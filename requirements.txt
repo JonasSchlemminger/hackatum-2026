@@ -1,0 +1,6 @@
+numpy>=1.26
+pandas>=2.1
+matplotlib>=3.8
+python-dotenv>=1.0
+pytest>=8.0
+# add the sponsor's SDK here, e.g. optibook / imc client, pinned to the version they give you
