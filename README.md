@@ -45,7 +45,8 @@ notebooks/      exploration (cleared outputs before commit)
 data/           local only, git-ignored (README explains how to get it)
 results/        small plots/CSVs we want judges to see
 docs/           slides / pitch PDF
-tests/          quick sanity tests for strategy + risk
+src/toolkit/    general quant: markov.py, decision.py, signal.py (see docs/GENERAL_QUANT.md)
+tests/          quick sanity tests for strategy, risk + toolkit
 ```
 
 ## License
