@@ -1,0 +1,150 @@
+"""Safe wrapper around optibook.synchronous_client.Exchange.
+
+Every insert/amend/delete goes through a token-bucket rate limiter and pre-trade limit checks,
+so a bug in a strategy cannot get the team disconnected (rate) or rejected (limits).
+
+On the hackathon VS Code: `connect()` returns the real exchange (credentials are pre-configured).
+Locally (no optibook package): falls back to MockExchange so everything still runs.
+"""
+from __future__ import annotations
+import logging
+import threading
+import time
+from collections import deque
+
+from . import config
+
+log = logging.getLogger(__name__)
+
+try:  # only available on Optiver's hosted VS Code
+    from optibook.synchronous_client import Exchange as _OptibookExchange
+    HAVE_OPTIBOOK = True
+except ImportError:  # pragma: no cover - depends on environment
+    _OptibookExchange = None
+    HAVE_OPTIBOOK = False
+
+
+class RateLimiter:
+    """Sliding-window limiter: at most `rate` requests in any 1-second window. Blocks (sleeps) when full."""
+
+    def __init__(self, rate: int = config.SAFE_RATE, clock=time.monotonic, sleep=time.sleep):
+        self.rate, self.clock, self.sleep = rate, clock, sleep
+        self.sent: deque[float] = deque()
+        self.lock = threading.Lock()
+
+    def acquire(self, n: int = 1) -> None:
+        for _ in range(n):
+            with self.lock:
+                while True:
+                    now = self.clock()
+                    while self.sent and now - self.sent[0] >= 1.0:
+                        self.sent.popleft()
+                    if len(self.sent) < self.rate:
+                        self.sent.append(now)
+                        break
+                    self.sleep(1.0 - (now - self.sent[0]) + 1e-3)
+
+    def available(self) -> int:
+        now = self.clock()
+        return self.rate - sum(1 for t in self.sent if now - t < 1.0)
+
+
+class SafeExchange:
+    def __init__(self, exchange, rate: int = config.SAFE_RATE,
+                 position_limit: int = config.POSITION_LIMIT,
+                 outstanding_limit: int = config.OUTSTANDING_LIMIT, limiter: RateLimiter | None = None):
+        self.e = exchange
+        self.limiter = limiter or RateLimiter(rate)
+        self.position_limit = position_limit
+        self.outstanding_limit = outstanding_limit
+        self.rejected = 0
+
+    # ---------- read-only (no rate cost) ----------
+    def book(self, instrument: str):
+        return self.e.get_last_price_book(instrument)
+
+    def best(self, instrument: str):
+        """(best_bid, best_ask) prices or None."""
+        b = self.book(instrument)
+        if b is None:
+            return None, None
+        return (b.bids[0].price if b.bids else None), (b.asks[0].price if b.asks else None)
+
+    def positions(self) -> dict[str, int]:
+        return self.e.get_positions()
+
+    def outstanding(self, instrument: str):
+        return self.e.get_outstanding_orders(instrument)
+
+    def pnl(self) -> float | None:
+        try:
+            return self.e.get_pnl()
+        except Exception:  # no trade ticks yet
+            return None
+
+    # ---------- limit checks ----------
+    def can_insert(self, instrument: str, side: str, volume: int) -> tuple[bool, str]:
+        """Worst case: all our resting orders on that side fill, plus this one."""
+        if volume <= 0:
+            return False, "volume<=0"
+        pos = self.positions().get(instrument, 0)
+        orders = self.outstanding(instrument).values()
+        resting_bid = sum(o.volume for o in orders if o.side == "bid")
+        resting_ask = sum(o.volume for o in orders if o.side == "ask")
+        if resting_bid + resting_ask + volume > self.outstanding_limit:
+            return False, "outstanding volume limit"
+        if side == "bid" and pos + resting_bid + volume > self.position_limit:
+            return False, "position limit (bid)"
+        if side == "ask" and pos - resting_ask - volume < -self.position_limit:
+            return False, "position limit (ask)"
+        return True, ""
+
+    # ---------- write (rate-limited) ----------
+    def insert(self, instrument: str, side: str, price: float, volume: int, order_type: str = "limit"):
+        ok, why = self.can_insert(instrument, side, volume)
+        if not ok:
+            self.rejected += 1
+            log.debug("blocked %s %s %s@%s: %s", instrument, side, volume, price, why)
+            return None
+        price = round(round(price / config.TICK) * config.TICK, 2)
+        self.limiter.acquire()
+        r = self.e.insert_order(instrument, price=price, volume=volume, side=side, order_type=order_type)
+        if not r.success:
+            log.warning("insert failed %s %s %s@%s: %s", instrument, side, volume, price, r.error_reason)
+            return None
+        return r.order_id
+
+    def amend(self, instrument: str, order_id: int, volume: int) -> bool:
+        self.limiter.acquire()
+        return self.e.amend_order(instrument, order_id=order_id, volume=volume).success
+
+    def delete(self, instrument: str, order_id: int) -> bool:
+        self.limiter.acquire()
+        return self.e.delete_order(instrument, order_id=order_id).success
+
+    def delete_all(self, instrument: str) -> None:
+        # Unknown how the server counts delete_orders; charge one token per resting order to be safe.
+        n = max(1, len(self.outstanding(instrument)))
+        self.limiter.acquire(n)
+        self.e.delete_orders(instrument)
+
+    def flatten(self, instrument: str, max_slippage_ticks: int = 5) -> None:
+        """Close the position with an IOC at a capped price."""
+        pos = self.positions().get(instrument, 0)
+        bid, ask = self.best(instrument)
+        if pos > 0 and bid is not None:
+            self.insert(instrument, "ask", bid - max_slippage_ticks * config.TICK, pos, "ioc")
+        elif pos < 0 and ask is not None:
+            self.insert(instrument, "bid", ask + max_slippage_ticks * config.TICK, -pos, "ioc")
+
+
+def connect(mock: bool = False, **kwargs) -> SafeExchange:
+    """Real exchange on the hackathon VS Code, mock otherwise. Remember: ONE connection per team."""
+    if mock or not HAVE_OPTIBOOK:
+        from .mock import MockExchange
+        log.info("Using MockExchange (optibook not installed or --mock)")
+        e = MockExchange(**kwargs)
+    else:
+        e = _OptibookExchange()
+    e.connect()
+    return SafeExchange(e)

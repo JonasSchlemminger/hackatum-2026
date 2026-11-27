@@ -27,6 +27,9 @@ Short summary of the task in our own words (sponsor, exchange/simulator, instrum
 
 Plots live in `results/` (PnL curve, position over time).
 
+## Optibook quick start
+See [docs/OPTIBOOK.md](docs/OPTIBOOK.md): `python -m src.optibook_bot.recorder`, `... .explore`, `... .market_maker`.
+
 ## Run it
 ```bash
 python -m venv .venv && source .venv/bin/activate
@@ -39,7 +42,8 @@ pytest -q
 
 ## Repo layout
 ```
-src/            live bot: exchange client, strategy, risk
+src/optibook_bot/  Optiver Optibook bot: safe client, recorder, market maker, explore (docs/OPTIBOOK.md)
+src/            generic template: exchange client, strategy, risk
 backtest/       offline simulator + replay of recorded data
 notebooks/      exploration (cleared outputs before commit)
 data/           local only, git-ignored (README explains how to get it)
