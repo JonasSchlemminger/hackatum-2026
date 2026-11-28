@@ -144,6 +144,7 @@ class Params:
     hedge_min: int = 5               # only re-hedge when the leader is off target by >= this many shares
     dry_run: bool = False            # compute + log signals, send nothing
     loop_sleep: float = 0.1
+    record_every_s: float = 0.0      # >0: write exports / poll ticks at most this often (keeps a fast loop cheap)
     pull_ticks: float = 0.0          # >0: when the leader moves >= this many ticks within pull_window_s, cancel the
     pull_window_s: float = 0.5       #     follower quote on the side about to be sniped (leader up -> pull ask)
     pull_cooldown_s: float = 1.5     #     and keep it off this long
@@ -172,7 +173,11 @@ class LeadLag:
         self.pulled: dict[tuple[str, str], float] = {}   # (stock, side) -> quote blocked until this time
         self.pulls = 0
         self._now = 0.0
-        self.pinned: set[str] = set()            # followers whose model the rolling refit must not replace
+        self.pinned: set[str] = set()
+        self.last_keys: dict[str, tuple] = {}
+        self.last_record = -1e9
+        self.step_ms: list[float] = []           # loop timing for the status line
+        self.take_age_ms: list[float] = []       # exchange book timestamp -> our IOC send            # followers whose model the rolling refit must not replace
         self.book_rows: deque = deque()          # (ts, instrument, bid, bid_vol, ask, ask_vol) for rolling refits
         self.last_refit = clock()
         if record:
@@ -222,7 +227,7 @@ class LeadLag:
         self.refit(df, now)
 
     # --- pieces ---
-    def _take(self, s, side, price, avail, pos, now):
+    def _take(self, s, side, price, avail, pos, now, book=None):
         if now - self.last_take.get((s, side), -1e9) < self.p.cooldown_s:
             return pos
         room = self.p.max_pos - pos if side == "bid" else self.p.max_pos + pos
@@ -231,7 +236,13 @@ class LeadLag:
             return pos
         self.signals += 1
         self.last_take[(s, side)] = now
-        log.info("TAKE %s %s %d @ %.2f%s", s, side, vol, price, " (dry-run)" if self.p.dry_run else "")
+        age = None
+        ts = getattr(book, "timestamp", None)
+        if ts is not None and hasattr(ts, "timestamp"):
+            age = (time.time() - ts.timestamp()) * 1e3      # exchange book time -> now (includes clock skew)
+            self.take_age_ms.append(age); del self.take_age_ms[:-500]
+        log.info("TAKE %s %s %d @ %.2f%s%s", s, side, vol, price, " (dry-run)" if self.p.dry_run else "",
+                 f" book_age={age:.0f}ms" if age is not None else "")
         if self.p.dry_run:
             return pos
         if self.ex.insert(s, side, price, vol, "ioc") is not None:
@@ -310,27 +321,33 @@ class LeadLag:
 
     # --- main loop body ---
     def step(self):
+        t_start = time.perf_counter()
         now = self.clock()
         self._now = now
-        if self.rec:
-            snap = self.rec.snapshot(self.ex.e)
-            ticks, own = snap.get("ticks", {}), snap.get("own_trade_ids", set())
-        else:
-            ticks = {s: self.ex.e.poll_new_trade_ticks(s) for s in self.stocks}
-            own = {getattr(t, "trade_id", None) for s in self.stocks for t in self.ex.e.poll_new_trades(s)}
-        # our own trades must not feed the flow signal (else our IOC buys look like buy flow -> buy more)
-        ticks = {s: [t for t in v if getattr(t, "trade_id", None) not in own] for s, v in ticks.items()}
-        for s in self.stocks:
-            self.flow[s].add(now, signed_volume(ticks.get(s)))
+        if now - self.last_record >= self.p.record_every_s:
+            self.last_record = now
+            if self.rec:
+                snap = self.rec.snapshot(self.ex.e)
+                ticks, own = snap.get("ticks", {}), snap.get("own_trade_ids", set())
+            else:
+                ticks = {s: self.ex.e.poll_new_trade_ticks(s) for s in self.stocks}
+                own = {getattr(t, "trade_id", None) for s in self.stocks for t in self.ex.e.poll_new_trades(s)}
+            # our own trades must not feed the flow signal (else our IOC buys look like buy flow -> buy more)
+            ticks = {s: [t for t in v if getattr(t, "trade_id", None) not in own] for s, v in ticks.items()}
+            for s in self.stocks:
+                self.flow[s].add(now, signed_volume(ticks.get(s)))
         books, micros = {}, {}
         for s in self.stocks:
             b = self.ex.book(s)
             if b is None or not b.bids or not b.asks:
                 continue
             books[s], micros[s] = b, microprice(b)
-            self.hist[s].add(now, micros[s])
-            if self.p.rolling:
-                self.book_rows.append((now, s, b.bids[0].price, b.bids[0].volume, b.asks[0].price, b.asks[0].volume))
+            key = (b.bids[0].price, b.bids[0].volume, b.asks[0].price, b.asks[0].volume)
+            if key != self.last_keys.get(s):      # store history only on change: a fast loop stays cheap
+                self.last_keys[s] = key
+                self.hist[s].add(now, micros[s])
+                if self.p.rolling:
+                    self.book_rows.append((now, s, *key))
         if self.p.rolling:
             self._maybe_refit(now)
         positions = self.ex.positions()
@@ -349,9 +366,9 @@ class LeadLag:
             book, pos, thr = books[s], positions.get(s, 0), self.take_threshold(m) * config.TICK
             ask, bid = book.asks[0], book.bids[0]
             if fair - ask.price >= thr:
-                pos = self._take(s, "bid", ask.price, ask.volume, pos, now)
+                pos = self._take(s, "bid", ask.price, ask.volume, pos, now, book)
             elif bid.price - fair >= thr:
-                pos = self._take(s, "ask", bid.price, bid.volume, pos, now)
+                pos = self._take(s, "ask", bid.price, bid.volume, pos, now, book)
             if self.p.quote and not self.p.dry_run:
                 self._quote(s, fair, book, pos)
         if self.p.quote and not self.p.dry_run:
@@ -360,6 +377,8 @@ class LeadLag:
                     self._quote(s, micros[s], books[s], positions.get(s, 0))
         if self.p.hedge:
             self._hedge(self.ex.positions(), micros)
+        self.step_ms.append((time.perf_counter() - t_start) * 1e3)
+        del self.step_ms[:-2000]
 
     def shutdown(self):
         self.ex.shutdown(self.stocks)
@@ -421,6 +440,11 @@ def main():
     ap.add_argument("--flow-take-ticks", type=float, default=None, help="force IOC threshold for --flow-model followers")
     ap.add_argument("--pull-ticks", type=float, default=0.0,
                     help="cancel a follower quote when its leader moves >= this many ticks in 0.5s (0 = off)")
+    ap.add_argument("--loop-sleep", type=float, default=Params.loop_sleep,
+                    help="seconds between loops (0.1 default; 0.005 = react within ~5ms of a book change)")
+    ap.add_argument("--rate", type=int, default=config.SAFE_RATE,
+                    help=f"our request limit per second (default {config.SAFE_RATE}; exchange disconnects above "
+                         f"{config.EXCHANGE_RATE_LIMIT}, capped at 22)")
     ap.add_argument("--flatten-on-exit", action="store_true", help="IOC out of all positions on stop (max 5 ticks slippage)")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
@@ -432,6 +456,10 @@ def main():
         models, clock = _mock_models(ex), (lambda: float(ex.e.t))
     else:
         ex, clock = connect(), time.time
+        if a.rate != config.SAFE_RATE:
+            from .client import RateLimiter
+            ex.limiter = RateLimiter(max(1, min(a.rate, 22)))
+            log.info("rate limit %d req/s", ex.limiter.rate)
         if a.refit or not Path(a.params).exists():
             from .lead_lag_backtest import fit_from_folder
             log.info("fitting models from %s/books.csv", a.folder)
@@ -458,7 +486,8 @@ def main():
                  [round(x, 3) for x in m.a], [round(x, 3) for x in m.b], [f"{x:.2e}" for x in m.c], m.r2, m.take_ticks)
 
     p = Params(take_ticks=a.take_ticks, take_size=a.take_size, quote=not a.no_quote, half_spread_ticks=a.half_spread,
-               quote_size=a.quote_size, max_pos=a.max_pos, skew_ticks_per_100=a.skew, join=a.join, pull_ticks=a.pull_ticks, hedge=a.hedge, dry_run=a.dry_run,
+               quote_size=a.quote_size, max_pos=a.max_pos, skew_ticks_per_100=a.skew, join=a.join, pull_ticks=a.pull_ticks,
+               loop_sleep=a.loop_sleep, record_every_s=0.2 if a.loop_sleep < 0.1 else 0.0, hedge=a.hedge, dry_run=a.dry_run,
                rolling=a.rolling, rolling_window_s=a.window_min * 60, refit_every_s=a.refit_min * 60)
     bot = LeadLag(ex, models, p, record=not a.mock, clock=clock, quote_only=config.STOCKS if a.quote_all else ())
     bot.pinned = pinned
@@ -511,8 +540,13 @@ def main():
                     if bot.rec:
                         bot.rec.log_pnl(ex.e)
                     pos = ex.positions()
-                    log.info("pnl=%s pos=%s signals=%d takes=%d pulls=%d blocked=%d errors=%d", ex.pnl(),
-                             {s: pos.get(s, 0) for s in bot.stocks}, bot.signals, bot.takes, bot.pulls, ex.rejected, ex.errors)
+                    st = sorted(bot.step_ms) or [0.0]
+                    age = sorted(bot.take_age_ms)
+                    log.info("pnl=%s pos=%s signals=%d takes=%d pulls=%d blocked=%d errors=%d step_ms p50=%.1f max=%.1f "
+                             "loops/s=%.0f%s", ex.pnl(), {s: pos.get(s, 0) for s in bot.stocks}, bot.signals, bot.takes,
+                             bot.pulls, ex.rejected, ex.errors, st[len(st) // 2], st[-1], len(bot.step_ms) / 5,
+                             f" take_book_age_ms p50={age[len(age) // 2]:.0f}" if age else "")
+                    bot.step_ms.clear()
                 except Exception as e:
                     log.warning("status log failed: %s", e)
             if not a.mock:

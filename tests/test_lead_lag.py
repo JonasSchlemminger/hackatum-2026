@@ -347,3 +347,15 @@ def test_pull_off_by_default():
     ex.e.mid["NVDA"] += 0.5
     ex.e.t += 0.2; bot.step()
     assert bot.pulls == 0
+
+
+def test_fast_loop_stores_history_only_on_book_change():
+    m = PairModel("NVDA", "SNDK", a=[0.5], b=[0.0], take_ticks=TAKES_OFF)
+    bot, ex = _bot([m], record_every_s=1.0)
+    ex.e.step(); bot.step()
+    n = len(bot.hist["NVDA"].t)
+    for _ in range(50):                  # 50 loops, market unchanged
+        ex.e.t += 0.01; bot.step()
+    assert len(bot.hist["NVDA"].t) == n and len(bot.step_ms) == 51
+    ex.e.step(); bot.step()
+    assert len(bot.hist["NVDA"].t) == n + 1
