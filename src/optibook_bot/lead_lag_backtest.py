@@ -175,7 +175,7 @@ def pick_threshold(res: pd.DataFrame, min_trades: int, min_hit: float) -> float:
 
 
 def run(books: pd.DataFrame, pairs=DEFAULT_PAIRS, freq: str = "250ms", train: float = 0.5, delay: int = 1,
-        min_trades: int = 20, min_hit: float = 0.5, ticks: pd.DataFrame | None = None, flow_lags: int = 2,
+        min_trades: int = 20, min_hit: float = 0.5, min_r2: float = 0.02, ticks: pd.DataFrame | None = None, flow_lags: int = 2,
         verbose: bool = True, **fit_kw) -> list[PairModel]:
     grid = make_grid(books, freq, ticks)
     freq_s = freq_seconds(freq)
@@ -196,9 +196,10 @@ def run(books: pd.DataFrame, pairs=DEFAULT_PAIRS, freq: str = "250ms", train: fl
             cf = cumflow.iloc[:split] if cumflow is not None else None
             m_train = fit_pair(logm.iloc[:split], leader, follower, freq_s=freq_s, cumflow=cf, flow_lags=fl, **fit_kw)
             res = backtest_pair(grid, m_train, freq_s, start=split, delay=delay)
-            thr = pick_threshold(res, min_trades, min_hit)
+            r2t = oos_r2(grid, m_train, freq_s, split)
+            thr = pick_threshold(res, min_trades, min_hit) if r2t > min_r2 else TAKES_OFF
             score = float(res.loc[res.thr_ticks == thr, "total_ticks"].iloc[0]) if thr != TAKES_OFF else 0.0
-            tried.append((score, -fl, fl, m_train, res, thr, oos_r2(grid, m_train, freq_s, split)))
+            tried.append((score, -fl, fl, m_train, res, thr, r2t))
         score, _, fl, m_train, res, best, r2_test = max(tried, key=lambda x: (x[0], x[1]))
         m = fit_pair(logm, leader, follower, freq_s=freq_s, cumflow=cumflow, flow_lags=fl, **fit_kw)  # all data
         m.take_ticks = best
@@ -213,10 +214,12 @@ def run(books: pd.DataFrame, pairs=DEFAULT_PAIRS, freq: str = "250ms", train: fl
             print("   a (leader, 1s..):", np.round(m.a, 3), "  b (own):", np.round(m.b, 3),
                   "  flow:", [f"{x:.2e}" for x in m.c])
             print(res.round(3).to_string(index=False))
-            print(f"   -> take_ticks = {best}" + (f"  (no threshold with >= {min_trades} trades and hit >= {min_hit:.0%}: "
-                                                   "takes OFF, quote only)" if best == TAKES_OFF else ""))
-            if r2_test < 0.02:
-                print("   WARNING: out-of-sample r2 is tiny -> relationship unstable; keep size small or skip this pair")
+            if r2_test <= min_r2:
+                print(f"   -> take_ticks = {best}  (out-of-sample r2 {r2_test:.3f} <= {min_r2}: relationship unstable, "
+                      "takes OFF, quote only)")
+            else:
+                print(f"   -> take_ticks = {best}" + (f"  (no threshold with >= {min_trades} trades and hit >= {min_hit:.0%}: "
+                                                       "takes OFF, quote only)" if best == TAKES_OFF else ""))
     return models
 
 
@@ -240,13 +243,14 @@ def main():
     ap.add_argument("--flow-lags", type=int, default=2, help="seconds of follower trade flow to try as a feature (0 = off)")
     ap.add_argument("--min-trades", type=int, default=20)
     ap.add_argument("--min-hit", type=float, default=0.5, help="min share of winning takes (5s) to enable takes")
+    ap.add_argument("--min-r2", type=float, default=0.02, help="min out-of-sample r2 to enable takes")
     ap.add_argument("--pairs", nargs="*", default=None, help="e.g. NVDA:SNDK AVGO:NBIS")
     a = ap.parse_args()
     pd.set_option("display.width", 160)
     pairs = [tuple(x.upper().split(":")) for x in a.pairs] if a.pairs else DEFAULT_PAIRS
     models = fit_from_folder(a.folder, pairs=pairs, freq=a.freq, train=a.train, delay=a.delay,
                              horizon_s=a.horizon, lags=a.lags, own_lags=a.own_lags,
-                             flow_lags=a.flow_lags, min_trades=a.min_trades, min_hit=a.min_hit)
+                             flow_lags=a.flow_lags, min_trades=a.min_trades, min_hit=a.min_hit, min_r2=a.min_r2)
     save_models(models, a.out)
     print(f"\nsaved {a.out}")
 

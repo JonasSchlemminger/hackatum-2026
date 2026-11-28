@@ -155,3 +155,27 @@ def test_strategy_runs_with_flow_model(models):
         ex.e.step(); bot.step()
     assert bot.takes > 0
     assert bot.flow["SNDK"].v                     # our own IOC fills show up as public ticks in the mock
+
+
+def test_unstable_pair_gets_takes_off():
+    # leader and follower independent -> out-of-sample r2 ~ 0 -> no takes even if a threshold looks lucky
+    rng = np.random.default_rng(1)
+    n, t0 = 2000, pd.Timestamp("2026-11-28 10:00", tz="UTC")
+    rows = []
+    for s, p0 in (("AVGO", 300), ("NBIS", 90)):
+        px = p0 * np.exp(np.cumsum(rng.normal(0, 1e-3, n)))
+        rows += [dict(ts=t0 + pd.Timedelta(seconds=i), instrument=s, bid=px[i] - .05, bid_vol=10, ask=px[i] + .05,
+                      ask_vol=10) for i in range(n)]
+    m, = run(pd.DataFrame(rows), pairs=[("AVGO", "NBIS")], freq="1s", verbose=False, min_trades=1, min_hit=0.0)
+    assert m.take_ticks == TAKES_OFF
+
+
+def test_pairs_cli_accepts_space_separated(monkeypatch):
+    import sys
+    from src.optibook_bot import lead_lag
+    seen = {}
+    monkeypatch.setattr(sys, "argv", ["lead_lag", "--mock", "--seconds", "0", "--pairs", "NVDA:SNDK", "MU:CRWV"])
+    monkeypatch.setattr(lead_lag, "LeadLag", lambda ex, models, *a, **k: seen.setdefault("m", models) and
+                        type("B", (), {"stocks": [], "rec": None, "shutdown": lambda self: None, "resting": {}})())
+    lead_lag.main()
+    assert [(m.leader, m.follower) for m in seen["m"]] == [("NVDA", "SNDK"), ("MU", "CRWV")]
