@@ -135,7 +135,8 @@ class Params:
     take_size: int = 10
     cooldown_s: float = 1.0          # min time between takes on the same follower+side
     quote: bool = True
-    half_spread_ticks: float = 0.5   # 0.5 = join the best bid/ask when fair is mid (spreads are 1 tick)
+    half_spread_ticks: float = 1.0
+    join: bool = False               # experimental: floor/ceil quotes (with --half-spread 0.5 = join the best). Lost money at size 20.
     quote_size: int = 5
     skew_ticks_per_100: float = 3.0  # quotes shift down this many ticks at +100 position
     max_pos: int = 80                # no new risk beyond this (exchange limit is 100)
@@ -246,11 +247,13 @@ class LeadLag:
     def _quote(self, s, fair, book, pos):
         center = fair - self.p.skew_ticks_per_100 * config.TICK * pos / 100
         hs = self.p.half_spread_ticks * config.TICK
-        # floor bids / ceil asks: never quote more aggressively than fair -/+ half spread
-        bid = min(round_tick(math.floor((center - hs) / config.TICK + 1e-6) * config.TICK),
-                  round_tick(book.asks[0].price - config.TICK))
-        ask = max(round_tick(math.ceil((center + hs) / config.TICK - 1e-6) * config.TICK),
-                  round_tick(book.bids[0].price + config.TICK))
+        if self.p.join:   # floor bids / ceil asks
+            bid = round_tick(math.floor((center - hs) / config.TICK + 1e-6) * config.TICK)
+            ask = round_tick(math.ceil((center + hs) / config.TICK - 1e-6) * config.TICK)
+        else:             # original behaviour (the one that made money): nearest tick
+            bid, ask = round_tick(center - hs), round_tick(center + hs)
+        bid = min(bid, round_tick(book.asks[0].price - config.TICK))
+        ask = max(ask, round_tick(book.bids[0].price + config.TICK))
         live = set(self.ex.outstanding(s).keys())
         self._sync_side(s, "bid", bid if pos < self.p.max_pos else None, live)
         self._sync_side(s, "ask", ask if pos > -self.p.max_pos else None, live)
@@ -362,6 +365,7 @@ def main():
     ap.add_argument("--skew", type=float, default=Params.skew_ticks_per_100, help="ticks of quote shift at +-100 position")
     ap.add_argument("--hedge", action="store_true")
     ap.add_argument("--dry-run", action="store_true", help="log signals, send no orders")
+    ap.add_argument("--join", action="store_true", help="experimental floor/ceil quoting (lost money at size 20)")
     ap.add_argument("--quote-all", action="store_true",
                     help="also market-make every other stock (leaders, AMD, VRT) around its microprice")
     ap.add_argument("--rolling", action="store_true",
@@ -395,7 +399,7 @@ def main():
                  [round(x, 3) for x in m.a], [round(x, 3) for x in m.b], [f"{x:.2e}" for x in m.c], m.r2, m.take_ticks)
 
     p = Params(take_ticks=a.take_ticks, take_size=a.take_size, quote=not a.no_quote, half_spread_ticks=a.half_spread,
-               quote_size=a.quote_size, max_pos=a.max_pos, skew_ticks_per_100=a.skew, hedge=a.hedge, dry_run=a.dry_run,
+               quote_size=a.quote_size, max_pos=a.max_pos, skew_ticks_per_100=a.skew, join=a.join, hedge=a.hedge, dry_run=a.dry_run,
                rolling=a.rolling, rolling_window_s=a.window_min * 60, refit_every_s=a.refit_min * 60)
     bot = LeadLag(ex, models, p, record=not a.mock, clock=clock, quote_only=config.STOCKS if a.quote_all else ())
     if a.rolling and not a.mock:
