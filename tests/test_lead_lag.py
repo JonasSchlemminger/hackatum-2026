@@ -179,3 +179,19 @@ def test_pairs_cli_accepts_space_separated(monkeypatch):
                         type("B", (), {"stocks": [], "rec": None, "shutdown": lambda self: None, "resting": {}})())
     lead_lag.main()
     assert [(m.leader, m.follower) for m in seen["m"]] == [("NVDA", "SNDK"), ("MU", "CRWV")]
+
+
+def test_diag_runs(tmp_path, monkeypatch, capsys):
+    import sys
+    from src.optibook_bot import lead_lag_diag
+    books = mock_books(n=1900)
+    books.to_csv(tmp_path / "books.csv", index=False)
+    t = books.ts.iloc[-1000]
+    pd.DataFrame([dict(ts=t, instrument="SNDK", side="bid", price=70.0, volume=5, order_id=1),
+                  dict(ts=t, instrument="CRWV", side="ask", price=999.0, volume=5, order_id=2)]).to_csv(
+        tmp_path / "fills.csv", index=False)
+    pd.DataFrame({"ts": books.ts.iloc[::400], "pnl": range(len(books.ts.iloc[::400]))}).to_csv(tmp_path / "pnl.csv", index=False)
+    monkeypatch.setattr(sys, "argv", ["diag", "--folder", str(tmp_path), "--window", "10min"])
+    lead_lag_diag.main()
+    out = capsys.readouterr().out
+    assert "NVDA->SNDK" in out and "OUR FILLS" in out and "PnL change" in out
