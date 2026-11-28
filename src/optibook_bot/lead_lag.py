@@ -138,6 +138,7 @@ class Params:
     half_spread_ticks: float = 1.0
     join: bool = False               # experimental: floor/ceil quotes (with --half-spread 0.5 = join the best). Lost money at size 20.
     quote_size: int = 5
+    quote_sizes: dict = field(default_factory=dict)   # per-stock override, e.g. {"CRWV": 8}
     skew_ticks_per_100: float = 3.0  # quotes shift down this many ticks at +100 position
     max_pos: int = 80                # no new risk beyond this (exchange limit is 100)
     hedge: bool = False
@@ -260,7 +261,7 @@ class LeadLag:
             self.ex.delete(s, cur[0]); self.resting.pop((s, side))
         if target is None:
             return
-        oid = self.ex.insert(s, side, target, self.p.quote_size)
+        oid = self.ex.insert(s, side, target, self.p.quote_sizes.get(s, self.p.quote_size))
         if oid is not None:
             self.resting[(s, side)] = (oid, target)
 
@@ -418,6 +419,7 @@ def main():
     ap.add_argument("--half-spread", type=float, default=Params.half_spread_ticks)
     ap.add_argument("--quote-size", type=int, default=Params.quote_size)
     ap.add_argument("--max-pos", type=int, default=Params.max_pos)
+    ap.add_argument("--quote-sizes", nargs="*", default=[], help="per-stock quote size, e.g. CRWV=8 SNDK=8")
     ap.add_argument("--skew", type=float, default=Params.skew_ticks_per_100, help="ticks of quote shift at +-100 position")
     ap.add_argument("--hedge", action="store_true")
     ap.add_argument("--dry-run", action="store_true", help="log signals, send no orders")
@@ -490,7 +492,7 @@ def main():
                  [round(x, 3) for x in m.a], [round(x, 3) for x in m.b], [f"{x:.2e}" for x in m.c], m.r2, m.take_ticks)
 
     p = Params(take_ticks=a.take_ticks, take_size=a.take_size, quote=not a.no_quote, half_spread_ticks=a.half_spread,
-               quote_size=a.quote_size, max_pos=a.max_pos, skew_ticks_per_100=a.skew, join=a.join, pull_ticks=a.pull_ticks,
+               quote_size=a.quote_size, quote_sizes={k.upper(): int(v) for k, v in (x.split("=") for x in a.quote_sizes)}, max_pos=a.max_pos, skew_ticks_per_100=a.skew, join=a.join, pull_ticks=a.pull_ticks,
                loop_sleep=a.loop_sleep, record_every_s=0.2 if a.loop_sleep < 0.1 else 0.0, hedge=a.hedge, dry_run=a.dry_run,
                rolling=a.rolling, rolling_window_s=a.window_min * 60, refit_every_s=a.refit_min * 60)
     bot = LeadLag(ex, models, p, record=not a.mock, clock=clock, quote_only=config.STOCKS if a.quote_all else ())

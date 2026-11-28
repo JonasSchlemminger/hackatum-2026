@@ -400,3 +400,18 @@ def test_dislocation_enters_on_z_jump_and_exits_after_hold():
     for t in range(81, 95):
         tick(t)
     assert d.open is None and ex.positions()["SNDK"] == 0 and ex.positions()["NVDA"] == 0
+
+
+def test_take_size_zero_disables_all_lead_lag_and_flow_takes(models):
+    flow = PairModel("NVDA", "SNDK", c=[1e-3, 0.0], take_ticks=0.0)
+    bot, ex = _bot(models + [flow], take_ticks=0.0, take_size=0)
+    for _ in range(300):
+        ex.e.step(); bot.step()
+    assert bot.takes == 0 and bot.signals == 0 and ex.errors == 0
+
+
+def test_per_stock_quote_sizes():
+    m = PairModel("NVDA", "SNDK", a=[0.0], b=[0.0], take_ticks=TAKES_OFF)
+    bot, ex = _bot([m], quote_size=5, quote_sizes={"SNDK": 8})
+    ex.e.step(); bot.step()
+    assert {o.volume for o in ex.outstanding("SNDK").values()} == {8}
