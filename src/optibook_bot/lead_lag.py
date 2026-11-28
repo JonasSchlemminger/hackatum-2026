@@ -166,6 +166,7 @@ class LeadLag:
         self.signals = 0
         self.takes = 0
         self.last_fair: dict[str, float] = {}
+        self.pinned: set[str] = set()            # followers whose model the rolling refit must not replace
         self.book_rows: deque = deque()          # (ts, instrument, bid, bid_vol, ask, ask_vol) for rolling refits
         self.last_refit = clock()
         if record:
@@ -183,7 +184,9 @@ class LeadLag:
     def refit(self, books, now=None) -> None:
         """Refit all pairs on `books` (DataFrame like books.csv); takes only where the last third backtests well."""
         from .lead_lag_backtest import run
-        pairs = [(m.leader, m.follower) for m in self.models]
+        pairs = [(m.leader, m.follower) for m in self.models if m.follower not in self.pinned]
+        if not pairs:
+            return
         try:
             new = run(books, pairs=pairs, freq="250ms", train=2 / 3, min_trades=self.p.rolling_min_trades,
                       min_hit=self.p.rolling_min_hit, min_r2=self.p.rolling_min_r2, flow_lags=0, verbose=False)
@@ -192,7 +195,7 @@ class LeadLag:
             return
         by_pair = {(m.leader, m.follower): m for m in new}
         self.models = [by_pair.get((m.leader, m.follower), m) for m in self.models]
-        for m in self.models:
+        for m in [x for x in self.models if x.follower not in self.pinned]:
             lag = 1 + max(range(len(m.a)), key=lambda k: abs(m.a[k])) if m.a else 0
             log.info("REFIT %s->%s main lag %ds, r2 test=%.3f -> %s", m.leader, m.follower, lag,
                      m.r2_test if m.r2_test is not None else float("nan"),
@@ -382,6 +385,10 @@ def main():
     ap.add_argument("--stat-arb-file", default="results/stat_arb_params.json")
     ap.add_argument("--stat-arb-size", type=int, default=5)
     ap.add_argument("--stat-arb-force", action="store_true", help="trade pairs even if the backtest disabled them")
+    ap.add_argument("--flow-model", nargs="*", default=None,
+                    help="followers to trade with the flow-only model from --flow-file instead of lead-lag, e.g. SNDK")
+    ap.add_argument("--flow-file", default="results/flow_params.json")
+    ap.add_argument("--flow-take-ticks", type=float, default=None, help="force IOC threshold for --flow-model followers")
     ap.add_argument("--flatten-on-exit", action="store_true", help="IOC out of all positions on stop (max 5 ticks slippage)")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
@@ -403,6 +410,17 @@ def main():
     if a.pairs:
         want = {tuple(x.upper().split(":")) for x in a.pairs}
         models = [m for m in models if (m.leader, m.follower) in want]
+    pinned = set()
+    if a.flow_model:   # replace those followers' models with the flow-only model (one model per follower: no double trading)
+        flow = {m.follower: m for m in load_models(a.flow_file)}
+        for s in (x.upper() for x in a.flow_model):
+            if s not in flow:
+                raise SystemExit(f"{s} not in {a.flow_file}; run lead_lag_backtest --flow-only --out {a.flow_file}")
+            fm = flow[s]
+            if a.flow_take_ticks is not None:
+                fm.take_ticks = a.flow_take_ticks
+            models = [m for m in models if m.follower != s] + [fm]
+            pinned.add(s)
     for m in models:
         log.info("model %s->%s a=%s b=%s flow=%s r2=%.3f take=%s", m.leader, m.follower,
                  [round(x, 3) for x in m.a], [round(x, 3) for x in m.b], [f"{x:.2e}" for x in m.c], m.r2, m.take_ticks)
@@ -411,6 +429,7 @@ def main():
                quote_size=a.quote_size, max_pos=a.max_pos, skew_ticks_per_100=a.skew, join=a.join, hedge=a.hedge, dry_run=a.dry_run,
                rolling=a.rolling, rolling_window_s=a.window_min * 60, refit_every_s=a.refit_min * 60)
     bot = LeadLag(ex, models, p, record=not a.mock, clock=clock, quote_only=config.STOCKS if a.quote_all else ())
+    bot.pinned = pinned
     if a.rolling and not a.mock:
         try:   # start from the most recent window of recorded data instead of waiting 10+ min
             import pandas as pd

@@ -288,3 +288,35 @@ def test_own_trades_do_not_count_as_flow():
         ex.e.step(); bot.step()
     assert bot.takes > 0
     assert not bot.flow["SNDK"].v        # in the mock every public tick is ours -> nothing counted
+
+
+def test_flow_model_replaces_lead_lag_for_that_follower(tmp_path, monkeypatch):
+    import sys
+    from src.optibook_bot import lead_lag
+    ll = [PairModel("NVDA", "SNDK", a=[0.1], b=[0.0], take_ticks=0.5), PairModel("MU", "CRWV", a=[0.1], b=[0.0], take_ticks=0.5)]
+    fl = [PairModel("NVDA", "SNDK", c=[6e-6, 7e-6], take_ticks=TAKES_OFF)]
+    save_models(ll, str(tmp_path / "ll.json")); save_models(fl, str(tmp_path / "fl.json"))
+    seen = {}
+
+    class Fake:
+        stocks, rec, resting = [], None, {}
+        def __init__(self, ex, models, *a, **k): seen["models"] = models
+        def shutdown(self): pass
+    monkeypatch.setattr(lead_lag, "connect", lambda: SafeExchange(MockExchange()))
+    monkeypatch.setattr(lead_lag, "LeadLag", Fake)
+    monkeypatch.setattr(sys, "argv", ["ll", "--seconds", "0", "--params", str(tmp_path / "ll.json"),
+                                      "--flow-model", "SNDK", "--flow-file", str(tmp_path / "fl.json"), "--flow-take-ticks", "0.5"])
+    lead_lag.main()
+    by = {m.follower: m for m in seen["models"]}
+    assert len(seen["models"]) == 2 and by["SNDK"].c and not by["SNDK"].a and by["SNDK"].take_ticks == 0.5
+
+
+def test_rolling_refit_skips_pinned_follower():
+    fm = PairModel("NVDA", "SNDK", c=[1e-5, 0.0], take_ticks=0.5)
+    bot, ex = _bot([fm, PairModel("AVGO", "NBIS", a=[0.0] * 5, b=[0.0] * 3, take_ticks=TAKES_OFF)],
+                   rolling=True, rolling_window_s=300, refit_every_s=60)
+    bot.pinned = {"SNDK"}
+    for _ in range(400):
+        ex.e.step(); bot.step()
+    by = {m.follower: m for m in bot.models}
+    assert by["SNDK"] is fm and by["NBIS"].r2_test is not None
