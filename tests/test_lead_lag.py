@@ -1,0 +1,118 @@
+import warnings
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.optibook_bot import config
+from src.optibook_bot.client import RateLimiter, SafeExchange
+from src.optibook_bot.explore import fwd_return
+from src.optibook_bot.lead_lag import History, LeadLag, PairModel, Params, load_models, save_models
+from src.optibook_bot.lead_lag_backtest import TAKES_OFF, run
+from src.optibook_bot.mock import MockExchange
+
+LINKS = {"SNDK": ("NVDA", 3, 0.8), "NBIS": ("AVGO", 1, 0.6), "CRWV": ("MU", 1, 0.6)}
+
+
+class FakeClock:
+    def __init__(self): self.t = 0.0
+    def __call__(self): return self.t
+    def sleep(self, d): self.t += d
+
+
+def mock_books(n=2000, seed=1):
+    e = MockExchange(seed=seed, links=LINKS, half_spread_ticks=0.5); e.connect()
+    rows, t0 = [], pd.Timestamp("2026-11-28 10:00", tz="UTC")
+    for i in range(n):
+        e.step()
+        for s in config.STOCKS:
+            b = e.get_last_price_book(s)
+            rows.append(dict(ts=t0 + pd.Timedelta(seconds=i), instrument=s, bid=b.bids[0].price,
+                             bid_vol=b.bids[0].volume, ask=b.asks[0].price, ask_vol=b.asks[0].volume))
+    return pd.DataFrame(rows)
+
+
+@pytest.fixture(scope="module")
+def models():
+    return run(mock_books(), freq="1s", verbose=False)
+
+
+def test_history_at():
+    h = History()
+    for t, p in [(0, 100), (1, 101), (2.5, 102)]:
+        h.add(t, p)
+    assert h.at(-1) is None
+    assert h.at(1.9) == pytest.approx(np.log(101))
+    assert h.at(10) == pytest.approx(np.log(102))
+
+
+def test_fit_finds_the_lag(models):
+    m = {x.follower: x for x in models}["SNDK"]
+    # follower copies 0.8 x the leader move 3s later -> leader moves 1..3s ago all predict the next 5s
+    assert all(c > 0.5 for c in m.a[:3]) and abs(m.a[4]) < 0.3
+    assert m.r2 > 0.3
+    assert m.take_ticks is not None and m.take_ticks != TAKES_OFF
+
+
+def test_backtest_turns_off_takes_without_edge(models):
+    # with 1 bar (=1s) delay a 1s lag is already gone -> no profitable threshold
+    assert {x.follower: x for x in models}["NBIS"].take_ticks == TAKES_OFF
+
+
+def test_params_roundtrip(models, tmp_path):
+    p = tmp_path / "p.json"
+    save_models(models, str(p))
+    back = load_models(str(p))
+    assert [(m.leader, m.follower, m.a) for m in back] == [(m.leader, m.follower, m.a) for m in models]
+
+
+def _bot(models, **kw):
+    e = MockExchange(seed=5, links=LINKS, half_spread_ticks=0.5); e.connect()
+    c = FakeClock()
+    ex = SafeExchange(e, limiter=RateLimiter(1000, clock=c, sleep=c.sleep))
+    return LeadLag(ex, models, Params(**kw), record=False, clock=lambda: float(e.t)), ex
+
+
+def test_strategy_trades_profitably_within_limits(models):
+    sndk = [m for m in models if m.follower == "SNDK"]
+    bot, ex = _bot(sndk, take_ticks=0.2)
+    for _ in range(600):
+        ex.e.step(); bot.step()
+        assert all(abs(p) <= config.POSITION_LIMIT for p in ex.positions().values())
+        for s in bot.stocks:
+            orders = ex.outstanding(s).values()
+            assert sum(o.volume for o in orders) <= config.OUTSTANDING_LIMIT
+            assert sum(o.side == "bid" for o in orders) <= 1 and sum(o.side == "ask" for o in orders) <= 1
+    assert bot.takes > 10
+    assert ex.pnl() > 0
+    bot.shutdown()
+    assert all(not ex.outstanding(s) for s in bot.stocks)
+
+
+def test_dry_run_sends_nothing(models):
+    bot, ex = _bot(models, take_ticks=0.0, dry_run=True)
+    for _ in range(200):
+        ex.e.step(); bot.step()
+    assert bot.signals > 0 and bot.takes == 0
+    assert all(p == 0 for p in ex.positions().values())
+    assert all(not ex.outstanding(s) for s in config.STOCKS)
+
+
+def test_hedge_offsets_follower_in_leader():
+    m = PairModel("MU", "CRWV", a=[0.0], b=[0.0], beta_now=1.0, take_ticks=TAKES_OFF)
+    bot, ex = _bot([m], quote=False, hedge=True)
+    ex.e.pos["CRWV"] = 40
+    ex.e.step(); bot.step()
+    want = -40 * ex.e.mid["CRWV"] / ex.e.mid["MU"]
+    assert ex.positions()["MU"] < 0 and abs(ex.positions()["MU"]) <= 20      # first slice, capped at 20
+    for _ in range(5):
+        ex.e.step(); bot.step()
+    assert abs(ex.positions()["MU"] - want) < 6
+
+
+def test_fwd_return_no_warning():
+    s = pd.Series([1.0, 2.0, 4.0, 8.0], index=pd.date_range("2026-01-01", periods=4, freq="1s", tz="UTC"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        r = fwd_return(s, 2)
+    assert r.iloc[0] == pytest.approx(3.0) and np.isnan(r.iloc[-1])

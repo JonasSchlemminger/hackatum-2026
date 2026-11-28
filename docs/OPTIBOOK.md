@@ -9,6 +9,8 @@ Universe: AMD, AVGO, CRWV, MU, NBIS, NVDA, SNDK, VRT · tick 0.10 · position ±
 | `client.py` | `connect()` → `SafeExchange` around `optibook.synchronous_client.Exchange` (falls back to `MockExchange` locally). All insert/amend/delete go through a sliding-window rate limiter (**15 req/s**, `config.SAFE_RATE`) and pre-trade checks: position + resting same-side volume + new ≤ 100, total resting ≤ 200. Also `flatten()` (IOC with capped slippage). |
 | `recorder.py` | Logs book changes, public trade ticks, our fills, social-media posts (+ matched tickers) and PnL via `optibook.exporter.Exporter` → `exports/*.csv`. |
 | `market_maker.py` | Quotes all 8 stocks around the microprice with inventory skew; only requotes a side when its price moved ≥ 1 tick; optional news skew. Records data while it runs. |
+| `lead_lag.py` | Lead-lag bot on NVDA→SNDK, AVGO→NBIS, MU→CRWV: follower fair = microprice × exp(predicted next-5s return from the leader's and its own last 1 s returns); IOC-takes the follower when the stale book is beyond fair by `take_ticks`, quotes around fair, optional leader hedge. Records data while it runs. |
+| `lead_lag_backtest.py` | Fits the models (OLS) on `exports/books.csv`, backtests IOC takes out of sample (markouts after paying the spread), picks `take_ticks` per pair → `results/lead_lag_params.json`. |
 | `explore.py` | Reads `exports/` and prints: spreads & vol, return correlations, lead-lag, trade-flow → future return, news reactions at 1/5/30/120 s. |
 | `news.py` | Rule-based sentiment + ticker matching (`config.ALIASES`). Extend after reading real posts. |
 | `mock.py` | Offline exchange with the same method names, for tests and dry runs. |
@@ -31,6 +33,25 @@ python -m src.optibook_bot.market_maker --size 10 --half-spread 2 --news-ticks 3
 ```
 Ctrl-C cancels all our orders (positions stay – flatten in the Visualiser or with `SafeExchange.flatten`).
 Use `tmux` / `nohup … &` so the bot survives a closed browser tab.
+
+## Lead-lag bot – run it (browser terminal, one line at a time)
+Paste each line separately; `nohup … &` keeps the bot alive if the tab drops. Use `tail -n`, not `tail -f`.
+```bash
+cd /home/workspace/hackatum-2026
+git pull
+pkill -f optibook_bot                       # one connection per team: stop recorder / market maker first (cancels their orders)
+python -m src.optibook_bot.lead_lag_backtest   # fit + pick thresholds from exports/, prints a table per pair
+nohup python -m src.optibook_bot.lead_lag --dry-run > ll.log 2>&1 &
+tail -n 30 ll.log                           # TAKE lines = what it would have done; no orders sent
+pkill -f optibook_bot
+nohup python -m src.optibook_bot.lead_lag --take-size 5 --quote-size 5 > ll.log 2>&1 &
+grep -E "pnl=|TAKE" ll.log | tail -n 20
+```
+Reading the backtest table: `markNs` = average ticks earned per share N seconds after the fill (spread already paid);
+`take_ticks = 99` means no profitable threshold, so that pair only quotes. Refit after more data with the same command
+(the bot keeps recording into `exports/`), then restart the bot. Useful flags: `--pairs NVDA:SNDK`, `--take-ticks 0.5`,
+`--no-quote`, `--hedge` (offset follower inventory in the leader), `--max-pos 50`, `--flatten-on-exit`, `--refit`.
+`pkill -f optibook_bot` now cancels all our orders like Ctrl-C; positions stay unless `--flatten-on-exit` was given.
 
 ## Where to look for edge (in this order)
 1. **Spreads vs. volatility** (`explore` §1): stocks with wide, stable spreads and low vol → market make them first.

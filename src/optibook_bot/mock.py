@@ -29,7 +29,9 @@ class MockExchange:
     seed: int = 0
     start_prices: dict = field(default_factory=lambda: {
         "AMD": 160, "AVGO": 330, "CRWV": 110, "MU": 140, "NBIS": 90, "NVDA": 180, "SNDK": 70, "VRT": 150})
-    half_spread_ticks: int = 2
+    half_spread_ticks: float = 2
+    # follower -> (leader, lag_steps, beta): follower copies beta x the leader's return from lag steps ago
+    links: dict = field(default_factory=dict)
 
     def __post_init__(self):
         self.rng = random.Random(self.seed)
@@ -42,6 +44,8 @@ class MockExchange:
         self.new_trades = {s: [] for s in config.STOCKS}
         self.feeds: list = []
         self.connected = False
+        self.t = 0                                    # simulated steps (use as a clock in tests)
+        self.rets = {s: [] for s in config.STOCKS}    # per-step log-return history
 
     # --- connection ---
     def connect(self): self.connected = True
@@ -51,10 +55,20 @@ class MockExchange:
     # --- simulation ---
     def step(self, n: int = 1):
         for _ in range(n):
+            self.t += 1
             factor = self.rng.gauss(0, 0.002)
-            for s in config.STOCKS:
-                beta = 1.5 if s in ("NVDA", "CRWV", "NBIS") else 1.0
-                self.mid[s] *= 1 + beta * factor + self.rng.gauss(0, 0.001)
+            for s in sorted(config.STOCKS, key=lambda x: x in self.links):   # leaders before followers
+                if s in self.links:
+                    leader, lag, b = self.links[s]
+                    hist = self.rets[leader]
+                    lead_ret = hist[-1 - lag] if len(hist) > lag else 0.0
+                    r = b * lead_ret + self.rng.gauss(0, 0.0003)
+                else:
+                    beta = 1.5 if s in ("NVDA", "CRWV", "NBIS") else 1.0
+                    r = beta * factor + self.rng.gauss(0, 0.001)
+                self.mid[s] *= 1 + r
+                self.rets[s].append(r)
+                del self.rets[s][:-50]
                 self._match(s)
             if self.rng.random() < 0.01:
                 s = self.rng.choice(config.STOCKS)

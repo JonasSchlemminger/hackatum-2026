@@ -61,16 +61,26 @@ def lead_lag(rets: pd.DataFrame, max_lag: int = 5) -> pd.DataFrame:
     return df.reindex(df["corr"].abs().sort_values(ascending=False).index).head(15).round(3)
 
 
-def flow_table(ticks: pd.DataFrame, m: pd.DataFrame, horizon: str = "5s") -> pd.DataFrame:
+def fwd_return(series: pd.Series, n: int) -> pd.Series:
+    """series[t+n]/series[t] - 1 on plain numpy arrays (no index/timedelta arithmetic -> no numpy warnings)."""
+    v = series.to_numpy(dtype=float)
+    out = np.full_like(v, np.nan)
+    if 0 < n < len(v):
+        out[:-n] = v[n:] / v[:-n] - 1
+    return pd.Series(out, index=series.index)
+
+
+def flow_table(ticks: pd.DataFrame, m: pd.DataFrame, horizon: str = "5s", freq: str = "1s") -> pd.DataFrame:
     t = ticks.copy()
     t["volume"] = pd.to_numeric(t.volume, errors="coerce")
     t["signed"] = np.where(t.aggressor == "bid", t.volume, -t.volume)
+    n = max(1, int(round(pd.Timedelta(horizon) / pd.Timedelta(freq))))   # bars, not seconds
     out = []
     for s, g in t.groupby("instrument"):
         if s not in m:
             continue
-        flow = g.set_index("ts").signed.resample("1s").sum().reindex(m.index, fill_value=0)
-        fwd = m[s].shift(-int(pd.Timedelta(horizon).total_seconds())) / m[s] - 1
+        flow = g.set_index("ts").signed.resample(freq).sum().reindex(m.index, fill_value=0)
+        fwd = fwd_return(m[s], n)
         out.append((s, len(g), flow.corr(fwd)))
     return pd.DataFrame(out, columns=["instrument", "n_trades", f"flow->ret{horizon} corr"]).round(3)
 
@@ -125,7 +135,7 @@ def main():
 
     ticks = _read(folder, "ticks.csv")
     if ticks is not None and not ticks.empty:
-        print("\n4) TRADE FLOW\n", flow_table(ticks, m))
+        print("\n4) TRADE FLOW\n", flow_table(ticks, m, freq=a.freq))
         names = pd.concat([ticks.buyer, ticks.seller]).value_counts().head(10)
         print("\n   most active counterparties\n", names.to_string())
 

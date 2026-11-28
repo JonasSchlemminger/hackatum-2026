@@ -1,0 +1,328 @@
+"""Lead-lag strategy: trade the slow follower when its leader has already moved.
+
+Measured on ~1h of live data (1s bars): NVDA->SNDK (lag 2-3s), AVGO->NBIS (lag 1-2s), MU->CRWV (lag 1-2s).
+
+Model (per pair, fitted by OLS in lead_lag_backtest.py on exports/books.csv):
+    predicted follower log-return over the next `horizon` seconds
+        = sum_k a_k * leader return in second k ago  +  sum_k b_k * follower return in second k ago
+    fair(follower) = microprice(follower) * exp(prediction)
+The follower's own lags (b) cancel the part of the leader's move the follower has already copied.
+
+Trading, per follower:
+  * TAKE: IOC buy at the best ask when fair - ask >= take_ticks (sell symmetric), with a cooldown and max position.
+  * QUOTE (optional): one bid and one ask around fair (+ inventory skew), never crossing the book;
+    a side is only requoted when its price moved >= 1 tick.
+  * HEDGE (optional): hold -beta_now * pos_follower * P_f / P_l shares of the leader (IOC to adjust).
+
+    python -m src.optibook_bot.lead_lag_backtest           # fit + pick thresholds -> results/lead_lag_params.json
+    python -m src.optibook_bot.lead_lag --dry-run          # live, log signals only
+    python -m src.optibook_bot.lead_lag                    # live trading
+    python -m src.optibook_bot.lead_lag --mock --seconds 300
+"""
+from __future__ import annotations
+import argparse
+import bisect
+import json
+import logging
+import signal
+import math
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from . import config
+from .client import SafeExchange, connect
+from .market_maker import microprice, round_tick
+
+log = logging.getLogger("leadlag")
+
+DEFAULT_PAIRS = [("NVDA", "SNDK"), ("AVGO", "NBIS"), ("MU", "CRWV")]
+DEFAULT_PARAMS_FILE = "results/lead_lag_params.json"
+
+
+# ----------------------------------------------------------------------------- model
+@dataclass
+class PairModel:
+    leader: str
+    follower: str
+    a: list = field(default_factory=list)   # leader coefficients, a[0] = most recent `step` seconds
+    b: list = field(default_factory=list)   # follower own-lag coefficients
+    step: float = 1.0                       # seconds per lag bucket
+    horizon: float = 4.0                    # prediction horizon in seconds
+    beta_now: float = 0.0                   # contemporaneous log-return beta (hedge ratio)
+    r2: float = 0.0
+    n: int = 0
+    take_ticks: float | None = None         # picked by the backtest; CLI --take-ticks overrides
+
+    def features(self, lead_at, foll_at, t: float):
+        """Bucket returns from two `value_at(t) -> log price | None` callables. None if history is too short."""
+        out = []
+        for coefs, at in ((self.a, lead_at), (self.b, foll_at)):
+            for k in range(1, len(coefs) + 1):
+                x1, x0 = at(t - (k - 1) * self.step), at(t - k * self.step)
+                if x1 is None or x0 is None:
+                    return None
+                out.append(x1 - x0)
+        return out
+
+    def predict(self, lead_at, foll_at, t: float) -> float | None:
+        x = self.features(lead_at, foll_at, t)
+        if x is None:
+            return None
+        return sum(c * v for c, v in zip(list(self.a) + list(self.b), x))
+
+
+def save_models(models: list[PairModel], path: str = DEFAULT_PARAMS_FILE) -> None:
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(json.dumps([asdict(m) for m in models], indent=2))
+
+
+def load_models(path: str = DEFAULT_PARAMS_FILE) -> list[PairModel]:
+    return [PairModel(**d) for d in json.loads(Path(path).read_text())]
+
+
+class History:
+    """Time series of log prices; `at(t)` = last value at or before t."""
+
+    def __init__(self, keep_s: float = 30.0):
+        self.keep, self.t, self.v = keep_s, [], []
+
+    def add(self, t: float, price: float | None) -> None:
+        if price is None or price <= 0:
+            return
+        self.t.append(t); self.v.append(math.log(price))
+        if len(self.t) > 4000:                        # trim occasionally, keep `keep` seconds
+            i = bisect.bisect_left(self.t, t - self.keep)
+            del self.t[:i], self.v[:i]
+
+    def at(self, t: float) -> float | None:
+        i = bisect.bisect_right(self.t, t) - 1
+        return self.v[i] if i >= 0 else None
+
+
+# ----------------------------------------------------------------------------- strategy
+@dataclass
+class Params:
+    take_ticks: float | None = None  # IOC when fair is beyond the opposite best by this many ticks (None = per-pair from backtest)
+    take_size: int = 10
+    cooldown_s: float = 1.0          # min time between takes on the same follower+side
+    quote: bool = True
+    half_spread_ticks: float = 1.0
+    quote_size: int = 5
+    skew_ticks_per_100: float = 3.0  # quotes shift down this many ticks at +100 position
+    max_pos: int = 80                # no new risk beyond this (exchange limit is 100)
+    hedge: bool = False
+    hedge_min: int = 5               # only re-hedge when the leader is off target by >= this many shares
+    dry_run: bool = False            # compute + log signals, send nothing
+    loop_sleep: float = 0.1
+
+
+class LeadLag:
+    def __init__(self, ex: SafeExchange, models: list[PairModel], p: Params, record: bool = True, clock=time.time):
+        self.ex, self.models, self.p, self.clock = ex, models, p, clock
+        self.stocks = sorted({m.leader for m in models} | {m.follower for m in models})
+        self.hist = {s: History() for s in self.stocks}
+        self.resting: dict[tuple[str, str], tuple[int, float]] = {}
+        self.last_take: dict[tuple[str, str], float] = {}
+        self.signals = 0
+        self.takes = 0
+        self.last_fair: dict[str, float] = {}
+        if record:
+            from .recorder import Recorder
+            self.rec = Recorder(ex.e)
+        else:
+            self.rec = None
+
+    def take_threshold(self, m: PairModel) -> float:
+        return self.p.take_ticks if self.p.take_ticks is not None else (m.take_ticks or 0.3)
+
+    # --- pieces ---
+    def _take(self, s, side, price, avail, pos, now):
+        if now - self.last_take.get((s, side), -1e9) < self.p.cooldown_s:
+            return pos
+        room = self.p.max_pos - pos if side == "bid" else self.p.max_pos + pos
+        vol = int(min(self.p.take_size, avail, room))
+        if vol <= 0:
+            return pos
+        self.signals += 1
+        self.last_take[(s, side)] = now
+        log.info("TAKE %s %s %d @ %.2f%s", s, side, vol, price, " (dry-run)" if self.p.dry_run else "")
+        if self.p.dry_run:
+            return pos
+        if self.ex.insert(s, side, price, vol, "ioc") is not None:
+            self.takes += 1
+            pos = self.ex.positions().get(s, 0)
+        return pos
+
+    def _sync_side(self, s, side, target, live_ids):
+        cur = self.resting.get((s, side))
+        if cur and cur[0] not in live_ids:
+            self.resting.pop((s, side)); cur = None
+        if cur and target is not None and abs(cur[1] - target) < config.TICK / 2:
+            return
+        if cur:
+            self.ex.delete(s, cur[0]); self.resting.pop((s, side))
+        if target is None:
+            return
+        oid = self.ex.insert(s, side, target, self.p.quote_size)
+        if oid is not None:
+            self.resting[(s, side)] = (oid, target)
+
+    def _quote(self, s, fair, book, pos):
+        center = fair - self.p.skew_ticks_per_100 * config.TICK * pos / 100
+        hs = self.p.half_spread_ticks * config.TICK
+        bid = min(round_tick(center - hs), round_tick(book.asks[0].price - config.TICK))
+        ask = max(round_tick(center + hs), round_tick(book.bids[0].price + config.TICK))
+        live = set(self.ex.outstanding(s).keys())
+        self._sync_side(s, "bid", bid if pos < self.p.max_pos else None, live)
+        self._sync_side(s, "ask", ask if pos > -self.p.max_pos else None, live)
+
+    def _hedge(self, positions, micros):
+        targets: dict[str, float] = {}
+        for m in self.models:
+            pf, pl = micros.get(m.follower), micros.get(m.leader)
+            if pf and pl:
+                targets[m.leader] = targets.get(m.leader, 0.0) - m.beta_now * positions.get(m.follower, 0) * pf / pl
+        for s, tgt in targets.items():
+            tgt = max(-self.p.max_pos, min(self.p.max_pos, round(tgt)))
+            diff = tgt - positions.get(s, 0)
+            if abs(diff) < self.p.hedge_min:
+                continue
+            bid, ask = self.ex.best(s)
+            side, px = ("bid", ask) if diff > 0 else ("ask", bid)
+            if px is None:
+                continue
+            log.info("HEDGE %s %s %d @ %.2f%s", s, side, abs(diff), px, " (dry-run)" if self.p.dry_run else "")
+            if not self.p.dry_run:
+                self.ex.insert(s, side, px, min(abs(diff), 20), "ioc")
+
+    # --- main loop body ---
+    def step(self):
+        now = self.clock()
+        if self.rec:
+            self.rec.snapshot(self.ex.e)
+        books, micros = {}, {}
+        for s in self.stocks:
+            b = self.ex.book(s)
+            if b is None or not b.bids or not b.asks:
+                continue
+            books[s], micros[s] = b, microprice(b)
+            self.hist[s].add(now, micros[s])
+        positions = self.ex.positions()
+        for m in self.models:
+            s = m.follower
+            if s not in books:
+                continue
+            pred = m.predict(self.hist[m.leader].at, self.hist[s].at, now)
+            if pred is None:
+                continue
+            fair = micros[s] * math.exp(pred)
+            self.last_fair[s] = fair
+            book, pos, thr = books[s], positions.get(s, 0), self.take_threshold(m) * config.TICK
+            ask, bid = book.asks[0], book.bids[0]
+            if fair - ask.price >= thr:
+                pos = self._take(s, "bid", ask.price, ask.volume, pos, now)
+            elif bid.price - fair >= thr:
+                pos = self._take(s, "ask", bid.price, bid.volume, pos, now)
+            if self.p.quote and not self.p.dry_run:
+                self._quote(s, fair, book, pos)
+        if self.p.hedge:
+            self._hedge(self.ex.positions(), micros)
+
+    def shutdown(self):
+        for s in self.stocks:
+            self.ex.delete_all(s)
+
+
+# ----------------------------------------------------------------------------- CLI
+def _mock_models(ex, seconds: int = 3000, pairs=DEFAULT_PAIRS) -> list[PairModel]:
+    """Fit on a fresh mock simulation (one step = one second) so --mock works without exports."""
+    import pandas as pd
+    from .lead_lag_backtest import fit_pair
+    from .mock import MockExchange
+    sim = MockExchange(seed=99, links=ex.e.links, half_spread_ticks=ex.e.half_spread_ticks)
+    rows = []
+    for _ in range(seconds):
+        sim.step()
+        rows.append({s: microprice(sim.get_last_price_book(s)) for s in config.STOCKS})
+    logm = pd.DataFrame(rows, index=pd.date_range("2026-01-01", periods=seconds, freq="1s")).apply(lambda c: c.map(math.log))
+    return [fit_pair(logm, l, f, freq_s=1.0) for l, f in pairs]
+
+
+def _on_sigterm(*_):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)   # a 2nd pkill must not interrupt the cleanup
+    raise KeyboardInterrupt
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--mock", action="store_true")
+    ap.add_argument("--seconds", type=float, default=float("inf"))
+    ap.add_argument("--params", default=DEFAULT_PARAMS_FILE, help="fitted models (run lead_lag_backtest first)")
+    ap.add_argument("--refit", action="store_true", help="fit from --folder at startup instead of loading --params")
+    ap.add_argument("--folder", default="exports")
+    ap.add_argument("--pairs", nargs="*", default=None, help="e.g. NVDA:SNDK MU:CRWV (default: all fitted pairs)")
+    ap.add_argument("--take-ticks", type=float, default=None, help="override the backtest's per-pair threshold")
+    ap.add_argument("--take-size", type=int, default=Params.take_size)
+    ap.add_argument("--no-quote", action="store_true")
+    ap.add_argument("--half-spread", type=float, default=Params.half_spread_ticks)
+    ap.add_argument("--quote-size", type=int, default=Params.quote_size)
+    ap.add_argument("--max-pos", type=int, default=Params.max_pos)
+    ap.add_argument("--hedge", action="store_true")
+    ap.add_argument("--dry-run", action="store_true", help="log signals, send no orders")
+    ap.add_argument("--flatten-on-exit", action="store_true", help="IOC out of all positions on stop (max 5 ticks slippage)")
+    a = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+
+    if a.mock:
+        from .mock import MockExchange
+        links = {"SNDK": ("NVDA", 3, 0.8), "NBIS": ("AVGO", 1, 0.6), "CRWV": ("MU", 1, 0.6)}
+        ex = SafeExchange(MockExchange(links=links, half_spread_ticks=0.5)); ex.e.connect()
+        models, clock = _mock_models(ex), (lambda: float(ex.e.t))
+    else:
+        ex, clock = connect(), time.time
+        if a.refit or not Path(a.params).exists():
+            from .lead_lag_backtest import fit_from_folder
+            log.info("fitting models from %s/books.csv", a.folder)
+            models = fit_from_folder(a.folder)
+            save_models(models, a.params)
+        else:
+            models = load_models(a.params)
+    if a.pairs:
+        want = {tuple(x.upper().split(":")) for x in a.pairs}
+        models = [m for m in models if (m.leader, m.follower) in want]
+    for m in models:
+        log.info("model %s->%s a=%s b=%s r2=%.3f take=%s", m.leader, m.follower,
+                 [round(x, 3) for x in m.a], [round(x, 3) for x in m.b], m.r2, m.take_ticks)
+
+    p = Params(take_ticks=a.take_ticks, take_size=a.take_size, quote=not a.no_quote, half_spread_ticks=a.half_spread,
+               quote_size=a.quote_size, max_pos=a.max_pos, hedge=a.hedge, dry_run=a.dry_run)
+    bot = LeadLag(ex, models, p, record=not a.mock, clock=clock)
+    signal.signal(signal.SIGTERM, _on_sigterm)   # `pkill -f optibook_bot` cancels our orders like Ctrl-C
+    end, last_log = time.time() + a.seconds, 0.0
+    try:
+        while time.time() < end:
+            if a.mock:
+                ex.e.step()
+            bot.step()
+            if time.time() - last_log > 5:
+                last_log = time.time()
+                if bot.rec:
+                    bot.rec.log_pnl(ex.e)
+                pos = ex.positions()
+                log.info("pnl=%s pos=%s signals=%d takes=%d blocked=%d", ex.pnl(),
+                         {s: pos.get(s, 0) for s in bot.stocks}, bot.signals, bot.takes, ex.rejected)
+            if not a.mock:
+                time.sleep(p.loop_sleep)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        bot.shutdown()
+        if a.flatten_on_exit and not a.dry_run:
+            for s in bot.stocks:
+                ex.flatten(s)
+        log.info("final pnl=%s pos=%s", ex.pnl(), ex.positions())
+
+
+if __name__ == "__main__":
+    main()

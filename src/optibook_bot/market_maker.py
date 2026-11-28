@@ -12,6 +12,7 @@ Design choices that matter more than parameters:
 from __future__ import annotations
 import argparse
 import logging
+import signal
 import time
 from dataclasses import dataclass
 
@@ -116,6 +117,11 @@ class MarketMaker:
             self.ex.delete_all(s)
 
 
+def _on_sigterm(*_):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)   # a 2nd pkill must not interrupt the cleanup
+    raise KeyboardInterrupt
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mock", action="store_true")
@@ -130,6 +136,7 @@ def main():
     ex = connect(mock=a.mock)
     mm = MarketMaker(ex, Params(size=a.size, half_spread_ticks=a.half_spread, news_ticks=a.news_ticks), a.stocks)
     end, last_log = time.time() + a.seconds, 0.0
+    signal.signal(signal.SIGTERM, _on_sigterm)   # `pkill -f optibook_bot` cancels our orders like Ctrl-C
     try:
         while time.time() < end:
             if hasattr(ex.e, "step"):
