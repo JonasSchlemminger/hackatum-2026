@@ -63,6 +63,7 @@ class Recorder:
         """raw = underlying optibook client (SafeExchange.e). Returns new feed posts and public trade ticks for strategies."""
         rows = {k: [] for k in HEADERS}
         ticks: dict[str, list] = {}
+        own_ids: set = set()
         for s in config.STOCKS:
             b = raw.get_last_price_book(s)
             if b is not None and b.bids and b.asks:
@@ -76,6 +77,7 @@ class Recorder:
             for t in ticks[s]:
                 rows["ticks.csv"].append([s, t.price, t.volume, t.aggressor_side, t.buyer, t.seller])
             for t in raw.poll_new_trades(s):
+                own_ids.add(getattr(t, "trade_id", None))
                 rows["fills.csv"].append([s, t.side, t.price, t.volume, t.order_id])
         posts = raw.poll_new_social_media_feeds()
         for p in posts:
@@ -83,7 +85,8 @@ class Recorder:
         rows = {k: v for k, v in rows.items() if v}
         if rows:
             self.out.export(rows)
-        return {"posts": posts, "ticks": ticks}
+        own_ids.discard(None)
+        return {"posts": posts, "ticks": ticks, "own_trade_ids": own_ids}
 
     def log_pnl(self, raw):
         try:

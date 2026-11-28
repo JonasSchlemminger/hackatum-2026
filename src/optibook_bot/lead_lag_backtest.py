@@ -176,7 +176,7 @@ def pick_threshold(res: pd.DataFrame, min_trades: int, min_hit: float) -> float:
 
 
 def run(books: pd.DataFrame, pairs=DEFAULT_PAIRS, freq: str = "250ms", train: float = 0.5, delay: int = 1,
-        min_trades: int = 20, min_hit: float = 0.5, min_r2: float = 0.02, ticks: pd.DataFrame | None = None, flow_lags: int = 2,
+        min_trades: int = 20, min_hit: float = 0.5, min_r2: float = 0.02, flow_only: bool = False, ticks: pd.DataFrame | None = None, flow_lags: int = 2,
         verbose: bool = True, **fit_kw) -> list[PairModel]:
     grid = make_grid(books, freq, ticks)
     freq_s = freq_seconds(freq)
@@ -187,6 +187,11 @@ def run(books: pd.DataFrame, pairs=DEFAULT_PAIRS, freq: str = "250ms", train: fl
         print(f"{len(logm)} bars of {freq} ({len(logm) * freq_s / 60:.0f} min); train on first {train:.0%}, test on rest"
               + ("; trade flow available" if cumflow is not None else "; no ticks.csv -> no flow signal"))
     variants = [0] + ([flow_lags] if cumflow is not None and flow_lags > 0 else [])
+    if flow_only:
+        if cumflow is None:
+            raise SystemExit("--flow-only needs exports/ticks.csv")
+        variants = [flow_lags]
+        fit_kw = {**fit_kw, "lags": 0, "own_lags": 0}
     models = []
     for leader, follower in pairs:
         if leader not in logm or follower not in logm:
@@ -246,13 +251,15 @@ def main():
     ap.add_argument("--min-trades", type=int, default=20)
     ap.add_argument("--min-hit", type=float, default=0.5, help="min share of winning takes (5s) to enable takes")
     ap.add_argument("--min-r2", type=float, default=0.02, help="min out-of-sample r2 to enable takes")
+    ap.add_argument("--flow-only", action="store_true",
+                    help="model = follower's own signed trade flow only (no leader); use with --out results/flow_params.json")
     ap.add_argument("--pairs", nargs="*", default=None, help="e.g. NVDA:SNDK AVGO:NBIS")
     a = ap.parse_args()
     pd.set_option("display.width", 160)
     pairs = [tuple(x.upper().split(":")) for x in a.pairs] if a.pairs else DEFAULT_PAIRS
     models = fit_from_folder(a.folder, pairs=pairs, freq=a.freq, train=a.train, delay=a.delay,
                              horizon_s=a.horizon, lags=a.lags, own_lags=a.own_lags,
-                             flow_lags=a.flow_lags, min_trades=a.min_trades, min_hit=a.min_hit, min_r2=a.min_r2)
+                             flow_lags=a.flow_lags, min_trades=a.min_trades, min_hit=a.min_hit, min_r2=a.min_r2, flow_only=a.flow_only)
     save_models(models, a.out)
     print(f"\nsaved {a.out}")
 

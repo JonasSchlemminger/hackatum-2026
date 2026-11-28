@@ -146,6 +146,10 @@ def test_backtest_picks_flow_variant_when_flow_predicts():
                               volume=abs(flow[i]), aggressor="bid" if flow[i] > 0 else "ask", buyer="", seller=""))
     m, = run(pd.DataFrame(books), pairs=[("NVDA", "SNDK")], freq="1s", ticks=pd.DataFrame(ticks), verbose=False)
     assert len(m.c) == 2 and m.c[0] > 0 and m.take_ticks != TAKES_OFF
+    f, = run(pd.DataFrame(books), pairs=[("NVDA", "SNDK")], freq="1s", ticks=pd.DataFrame(ticks), verbose=False,
+             flow_only=True)
+    assert f.a == [] and f.b == [] and f.c[0] > 0 and f.take_ticks != TAKES_OFF
+    assert f.predict(lambda t: None, lambda t: None, 10.0, lambda t: t) == pytest.approx(sum(f.c))   # no price history needed
 
 
 def test_strategy_runs_with_flow_model(models):
@@ -154,7 +158,7 @@ def test_strategy_runs_with_flow_model(models):
     for _ in range(200):
         ex.e.step(); bot.step()
     assert bot.takes > 0
-    assert bot.flow["SNDK"].v                     # our own IOC fills show up as public ticks in the mock
+    assert not bot.flow["SNDK"].v                 # mock ticks are all our own fills -> excluded
 
 
 def test_unstable_pair_gets_takes_off():
@@ -275,3 +279,12 @@ def test_stat_arb_passive_backtest_runs():
     books = mock_books(n=1500)
     out = sa_run(books, pairs=[("CRWV", "MU")], verbose=False, passive=True)
     assert out and out[0]["enabled"] is False          # passive never enables live trading by itself
+
+
+def test_own_trades_do_not_count_as_flow():
+    m = PairModel("NVDA", "SNDK", a=[0.5, 0.5, 0.5], b=[-0.2], c=[1e-5, 0.0], take_ticks=0.2)
+    bot, ex = _bot([m])
+    for _ in range(200):
+        ex.e.step(); bot.step()
+    assert bot.takes > 0
+    assert not bot.flow["SNDK"].v        # in the mock every public tick is ours -> nothing counted

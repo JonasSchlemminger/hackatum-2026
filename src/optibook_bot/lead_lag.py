@@ -281,9 +281,13 @@ class LeadLag:
     def step(self):
         now = self.clock()
         if self.rec:
-            ticks = self.rec.snapshot(self.ex.e).get("ticks", {})
+            snap = self.rec.snapshot(self.ex.e)
+            ticks, own = snap.get("ticks", {}), snap.get("own_trade_ids", set())
         else:
             ticks = {s: self.ex.e.poll_new_trade_ticks(s) for s in self.stocks}
+            own = {getattr(t, "trade_id", None) for s in self.stocks for t in self.ex.e.poll_new_trades(s)}
+        # our own trades must not feed the flow signal (else our IOC buys look like buy flow -> buy more)
+        ticks = {s: [t for t in v if getattr(t, "trade_id", None) not in own] for s, v in ticks.items()}
         for s in self.stocks:
             self.flow[s].add(now, signed_volume(ticks.get(s)))
         books, micros = {}, {}
