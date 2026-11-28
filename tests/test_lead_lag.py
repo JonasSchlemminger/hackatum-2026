@@ -268,3 +268,10 @@ def test_stat_arb_backtest_and_live():
         sa.step(float(t), books, {s: microprice(b) for s, b in books.items()})
         assert all(abs(p) <= config.POSITION_LIMIT for p in ex.positions().values())
     assert sa.trades > 0
+
+
+def test_stat_arb_passive_backtest_runs():
+    from src.optibook_bot.stat_arb import run as sa_run
+    books = mock_books(n=1500)
+    out = sa_run(books, pairs=[("CRWV", "MU")], verbose=False, passive=True)
+    assert out and out[0]["enabled"] is False          # passive never enables live trading by itself

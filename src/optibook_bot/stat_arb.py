@@ -109,7 +109,71 @@ def backtest_pair(grid, a: str, b: str, window: int, z_in: float, z_out: float =
             "net": round(end, 1), "net_1st_half": round(h1, 1), "net_2nd_half": round(end - h1, 1)}
 
 
-def run(books, pairs=DEFAULT_PAIRS, size: int = 5, delay: int = 1, verbose: bool = True):
+def backtest_pair_passive(grid, a: str, b: str, window: int, z_in: float, z_out: float = Z_OUT,
+                          z_stop: float = Z_STOP, size: int = 5, delay: int = 1, max_wait: int = 10):
+    """Leg A rests a limit order at its own best (joins the queue, re-joins each second); leg B is hedged by IOC
+    `delay` s after A fills. Conservative fill rule (we are last in the queue): a resting bid at p fills only when the
+    market trades through it, i.e. best bid < p or best ask <= p on a later bar (mirror for asks), at price p.
+    Entries not filled within `max_wait` s are cancelled; exits not filled within `max_wait` s cross both legs."""
+    micro, mid, bid, ask = grid["micro"], grid["mid"], grid["bid"], grid["ask"]
+    la, lb = np.log(micro[a].to_numpy(float)), np.log(micro[b].to_numpy(float))
+    beta, z = rolling_z(la, lb, window)
+    ma, mb = mid[a].to_numpy(float), mid[b].to_numpy(float)
+    ba, aa, bb, ab = (bid[a].to_numpy(float), ask[a].to_numpy(float), bid[b].to_numpy(float), ask[b].to_numpy(float))
+    n = len(z)
+    pos, qa, qb = 0, 0, 0
+    cash = 0.0
+    trades = fills = expired = 0
+    half, h1 = n // 2, None
+    order = None      # dict(want, ta, tb, price, since)
+    i = 0
+    while i < n - delay - 1:
+        if i == half and h1 is None:
+            h1 = cash + qa * ma[i] + qb * mb[i]
+        zi = z[i]
+        if order is not None:
+            da = order["ta"] - qa
+            p = order["price"]
+            filled = (da > 0 and (ba[i] < p - 1e-9 or aa[i] <= p + 1e-9)) or (da < 0 and (aa[i] > p + 1e-9 or ba[i] >= p - 1e-9))
+            if filled:
+                j = i + delay
+                db = order["tb"] - qb
+                cash -= da * p + db * (ab[j] if db > 0 else bb[j])
+                qa, qb, pos = order["ta"], order["tb"], order["want"]
+                trades += 1; fills += 1; order = None
+            elif i - order["since"] >= max_wait:
+                if order["want"] == 0:     # must get out: cross both legs
+                    j = i + delay
+                    da, db = -qa, -qb
+                    cash -= da * (aa[j] if da > 0 else ba[j]) + db * (ab[j] if db > 0 else bb[j])
+                    qa = qb = pos = 0
+                    trades += 1
+                expired += 1; order = None
+            else:                          # re-join the (possibly moved) best price
+                order["price"] = ba[i] if da > 0 else aa[i]
+            i += 1
+            continue
+        if np.isfinite(zi) and np.isfinite(beta[i]):
+            want = pos
+            if pos == 0 and z_in < abs(zi) < z_stop:
+                want = -1 if zi > 0 else 1
+            elif pos != 0 and (abs(zi) < z_out or abs(zi) > z_stop or pos * zi > 0):
+                want = 0
+            if want != pos:
+                ta = want * size
+                tb = -want * int(round(size * beta[i] * ma[i] / mb[i])) if want else 0
+                j = i + delay
+                order = {"want": want, "ta": ta, "tb": tb, "price": ba[j] if ta - qa > 0 else aa[j], "since": j}
+                i = j
+                continue
+        i += 1
+    end = cash + qa * ma[-1] + qb * mb[-1]
+    h1 = h1 if h1 is not None else 0.0
+    return {"pair": f"{a}/{b}", "window_s": window, "z_in": z_in, "trades": trades, "passive_fills": fills,
+            "expired": expired, "net": round(end, 1), "net_1st_half": round(h1, 1), "net_2nd_half": round(end - h1, 1)}
+
+
+def run(books, pairs=DEFAULT_PAIRS, size: int = 5, delay: int = 1, verbose: bool = True, passive: bool = False):
     import pandas as pd
     from .lead_lag_backtest import make_grid
     grid = make_grid(books, "1s")
@@ -120,18 +184,19 @@ def run(books, pairs=DEFAULT_PAIRS, size: int = 5, delay: int = 1, verbose: bool
     for a, b in pairs:
         if a not in grid["micro"] or b not in grid["micro"]:
             continue
-        rows = [backtest_pair(grid, a, b, w, zi, size=size, delay=delay) for w in WINDOWS_S for zi in Z_INS]
+        bt = backtest_pair_passive if passive else backtest_pair
+        rows = [bt(grid, a, b, w, zi, size=size, delay=delay) for w in WINDOWS_S for zi in Z_INS]
         df = pd.DataFrame(rows)
         ok = df[(df.trades >= 6) & (df.net_1st_half > 0) & (df.net_2nd_half > 0)]
         best = ok.loc[ok.net.idxmax()] if len(ok) else df.loc[df.net.idxmax()]
         enabled = bool(len(ok))
         chosen.append({"a": a, "b": b, "window_s": int(best.window_s), "z_in": float(best.z_in), "z_out": Z_OUT,
-                       "z_stop": Z_STOP, "enabled": enabled, "net": float(best.net), "trades": int(best.trades)})
+                       "z_stop": Z_STOP, "enabled": enabled and not passive, "passive_backtest_ok": enabled and passive, "net": float(best.net), "trades": int(best.trades)})
         if verbose:
             print(f"\n=== {a}/{b}")
             print(df.drop(columns="pair").to_string(index=False))
             print(f"   -> window {int(best.window_s)}s, z_in {best.z_in}: "
-                  + ("ENABLED (net positive in both halves)" if enabled else "DISABLED (no setting is net positive in both halves)"))
+                  + (("PASSIVE OK (net positive in both halves; not live yet)" if passive else "ENABLED (net positive in both halves)") if enabled else "DISABLED (no setting is net positive in both halves)"))
     return chosen
 
 
@@ -205,6 +270,8 @@ def main():
     ap.add_argument("--size", type=int, default=5)
     ap.add_argument("--delay", type=int, default=1, help="seconds between signal and fill")
     ap.add_argument("--pairs", nargs="*", default=None, help="e.g. CRWV:MU NBIS:AVGO")
+    ap.add_argument("--passive", action="store_true",
+                    help="backtest only: leg A rests at its best (earns the spread), leg B hedged by IOC on fill")
     a = ap.parse_args()
     import pandas as pd
     pd.set_option("display.width", 160)
@@ -212,7 +279,10 @@ def main():
     if books is None or books.empty:
         raise SystemExit(f"No {a.folder}/books.csv")
     pairs = [tuple(x.upper().split(":")) for x in a.pairs] if a.pairs else DEFAULT_PAIRS
-    specs = run(books, pairs, size=a.size, delay=a.delay)
+    specs = run(books, pairs, size=a.size, delay=a.delay, passive=a.passive)
+    if a.passive:
+        print("\n(passive is backtest-only: nothing saved. Tell Claude if a pair is net positive in both halves.)")
+        return
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     Path(a.out).write_text(json.dumps(specs, indent=2))
     print(f"\nsaved {a.out}")
