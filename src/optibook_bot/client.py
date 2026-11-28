@@ -58,6 +58,7 @@ class SafeExchange:
         self.position_limit = position_limit
         self.outstanding_limit = outstanding_limit
         self.rejected = 0
+        self.errors = 0
 
     # ---------- read-only (no rate cost) ----------
     def book(self, instrument: str):
@@ -99,16 +100,59 @@ class SafeExchange:
             return False, "position limit (ask)"
         return True, ""
 
-    # ---------- write (rate-limited) ----------
+    # ---------- connection ----------
+    def connected(self) -> bool:
+        try:
+            return bool(self.e.is_connected())
+        except Exception:
+            return False
+
+    def ensure_connected(self) -> bool:
+        """Reconnect if the connection dropped (the server kicks us on errors / network blips)."""
+        if self.connected():
+            return True
+        try:
+            log.warning("not connected -> reconnecting")
+            self.e.connect()
+        except Exception as ex:
+            log.warning("reconnect failed: %s", ex)
+        return self.connected()
+
+    # ---------- write (rate-limited, never raise) ----------
+    def _call(self, what: str, fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as ex:   # e.g. capnp KjException "would lead to a self-trade", or disconnected
+            self.errors += 1
+            log.warning("%s failed: %s", what, str(ex).splitlines()[0][:200])
+            return None
+
+    def _cancel_crossing_own(self, instrument: str, side: str, price: float) -> None:
+        """The exchange rejects orders that would trade with our own resting orders (self-trade). Pull those first."""
+        for oid, o in list(self.outstanding(instrument).items()):
+            if (side == "bid" and o.side == "ask" and o.price <= price + 1e-9) or \
+               (side == "ask" and o.side == "bid" and o.price >= price - 1e-9):
+                self.delete(instrument, oid)
+
     def insert(self, instrument: str, side: str, price: float, volume: int, order_type: str = "limit"):
-        ok, why = self.can_insert(instrument, side, volume)
+        try:
+            ok, why = self.can_insert(instrument, side, volume)
+            price = round(round(price / config.TICK) * config.TICK, 2)
+            if ok:
+                self._cancel_crossing_own(instrument, side, price)
+        except Exception as ex:
+            self.errors += 1
+            log.warning("pre-trade check failed %s: %s", instrument, ex)
+            return None
         if not ok:
             self.rejected += 1
             log.debug("blocked %s %s %s@%s: %s", instrument, side, volume, price, why)
             return None
-        price = round(round(price / config.TICK) * config.TICK, 2)
         self.limiter.acquire()
-        r = self.e.insert_order(instrument, price=price, volume=volume, side=side, order_type=order_type)
+        r = self._call(f"insert {instrument} {side} {volume}@{price}", self.e.insert_order,
+                       instrument, price=price, volume=volume, side=side, order_type=order_type)
+        if r is None:
+            return None
         if not r.success:
             log.warning("insert failed %s %s %s@%s: %s", instrument, side, volume, price, r.error_reason)
             return None
@@ -116,22 +160,39 @@ class SafeExchange:
 
     def amend(self, instrument: str, order_id: int, volume: int) -> bool:
         self.limiter.acquire()
-        return self.e.amend_order(instrument, order_id=order_id, volume=volume).success
+        r = self._call(f"amend {instrument}", self.e.amend_order, instrument, order_id=order_id, volume=volume)
+        return bool(r and r.success)
 
     def delete(self, instrument: str, order_id: int) -> bool:
         self.limiter.acquire()
-        return self.e.delete_order(instrument, order_id=order_id).success
+        r = self._call(f"delete {instrument}", self.e.delete_order, instrument, order_id=order_id)
+        return bool(r and r.success)
 
     def delete_all(self, instrument: str) -> None:
         # Unknown how the server counts delete_orders; charge one token per resting order to be safe.
-        n = max(1, len(self.outstanding(instrument)))
+        try:
+            n = max(1, len(self.outstanding(instrument)))
+        except Exception:
+            n = 1
         self.limiter.acquire(n)
-        self.e.delete_orders(instrument)
+        self._call(f"delete_all {instrument}", self.e.delete_orders, instrument)
+
+    def shutdown(self, instruments) -> None:
+        """Cancel everything; survives a dropped connection (reconnects once, then gives up quietly)."""
+        if not self.ensure_connected():
+            log.warning("shutdown: not connected, resting orders may remain - check the Visualiser")
+            return
+        for s in instruments:
+            self.delete_all(s)
 
     def flatten(self, instrument: str, max_slippage_ticks: int = 5) -> None:
         """Close the position with an IOC at a capped price."""
-        pos = self.positions().get(instrument, 0)
-        bid, ask = self.best(instrument)
+        try:
+            pos = self.positions().get(instrument, 0)
+            bid, ask = self.best(instrument)
+        except Exception as ex:
+            log.warning("flatten %s failed: %s", instrument, ex)
+            return
         if pos > 0 and bid is not None:
             self.insert(instrument, "ask", bid - max_slippage_ticks * config.TICK, pos, "ioc")
         elif pos < 0 and ask is not None:

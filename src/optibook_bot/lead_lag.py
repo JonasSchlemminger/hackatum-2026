@@ -47,6 +47,7 @@ class PairModel:
     follower: str
     a: list = field(default_factory=list)   # leader coefficients, a[0] = most recent `step` seconds
     b: list = field(default_factory=list)   # follower own-lag coefficients
+    c: list = field(default_factory=list)   # follower signed trade flow (aggressor buy - sell volume) per bucket
     step: float = 1.0                       # seconds per lag bucket
     horizon: float = 4.0                    # prediction horizon in seconds
     beta_now: float = 0.0                   # contemporaneous log-return beta (hedge ratio)
@@ -54,10 +55,14 @@ class PairModel:
     n: int = 0
     take_ticks: float | None = None         # picked by the backtest; CLI --take-ticks overrides
 
-    def features(self, lead_at, foll_at, t: float):
-        """Bucket returns from two `value_at(t) -> log price | None` callables. None if history is too short."""
+    def features(self, lead_at, foll_at, t: float, flow_at=None):
+        """Bucket differences of `value_at(t)` callables: log prices for leader/follower, cumulative signed
+        volume for flow. None if history is too short."""
         out = []
-        for coefs, at in ((self.a, lead_at), (self.b, foll_at)):
+        series = [(self.a, lead_at), (self.b, foll_at)]
+        if self.c:
+            series.append((self.c, flow_at or (lambda _t: 0.0)))
+        for coefs, at in series:
             for k in range(1, len(coefs) + 1):
                 x1, x0 = at(t - (k - 1) * self.step), at(t - k * self.step)
                 if x1 is None or x0 is None:
@@ -65,11 +70,11 @@ class PairModel:
                 out.append(x1 - x0)
         return out
 
-    def predict(self, lead_at, foll_at, t: float) -> float | None:
-        x = self.features(lead_at, foll_at, t)
+    def predict(self, lead_at, foll_at, t: float, flow_at=None) -> float | None:
+        x = self.features(lead_at, foll_at, t, flow_at)
         if x is None:
             return None
-        return sum(c * v for c, v in zip(list(self.a) + list(self.b), x))
+        return sum(c * v for c, v in zip(list(self.a) + list(self.b) + list(self.c), x))
 
 
 def save_models(models: list[PairModel], path: str = DEFAULT_PARAMS_FILE) -> None:
@@ -100,6 +105,25 @@ class History:
         return self.v[i] if i >= 0 else None
 
 
+class FlowHistory:
+    """Cumulative signed aggressor volume; `at(t)` = cumulative at or before t (0 before the first trade)."""
+
+    def __init__(self):
+        self.t, self.v = [], []
+
+    def add(self, t: float, signed_volume: float) -> None:
+        if signed_volume:
+            self.t.append(t); self.v.append((self.v[-1] if self.v else 0.0) + signed_volume)
+
+    def at(self, t: float) -> float:
+        i = bisect.bisect_right(self.t, t) - 1
+        return self.v[i] if i >= 0 else 0.0
+
+
+def signed_volume(ticks) -> float:
+    return float(sum(t.volume if t.aggressor_side == "bid" else -t.volume for t in ticks or []))
+
+
 # ----------------------------------------------------------------------------- strategy
 @dataclass
 class Params:
@@ -122,6 +146,7 @@ class LeadLag:
         self.ex, self.models, self.p, self.clock = ex, models, p, clock
         self.stocks = sorted({m.leader for m in models} | {m.follower for m in models})
         self.hist = {s: History() for s in self.stocks}
+        self.flow = {s: FlowHistory() for s in self.stocks}
         self.resting: dict[tuple[str, str], tuple[int, float]] = {}
         self.last_take: dict[tuple[str, str], float] = {}
         self.signals = 0
@@ -200,7 +225,11 @@ class LeadLag:
     def step(self):
         now = self.clock()
         if self.rec:
-            self.rec.snapshot(self.ex.e)
+            ticks = self.rec.snapshot(self.ex.e).get("ticks", {})
+        else:
+            ticks = {s: self.ex.e.poll_new_trade_ticks(s) for s in self.stocks}
+        for s in self.stocks:
+            self.flow[s].add(now, signed_volume(ticks.get(s)))
         books, micros = {}, {}
         for s in self.stocks:
             b = self.ex.book(s)
@@ -213,7 +242,7 @@ class LeadLag:
             s = m.follower
             if s not in books:
                 continue
-            pred = m.predict(self.hist[m.leader].at, self.hist[s].at, now)
+            pred = m.predict(self.hist[m.leader].at, self.hist[s].at, now, self.flow[s].at)
             if pred is None:
                 continue
             fair = micros[s] * math.exp(pred)
@@ -230,8 +259,7 @@ class LeadLag:
             self._hedge(self.ex.positions(), micros)
 
     def shutdown(self):
-        for s in self.stocks:
-            self.ex.delete_all(s)
+        self.ex.shutdown(self.stocks)
 
 
 # ----------------------------------------------------------------------------- CLI
@@ -292,8 +320,8 @@ def main():
         want = {tuple(x.upper().split(":")) for x in a.pairs}
         models = [m for m in models if (m.leader, m.follower) in want]
     for m in models:
-        log.info("model %s->%s a=%s b=%s r2=%.3f take=%s", m.leader, m.follower,
-                 [round(x, 3) for x in m.a], [round(x, 3) for x in m.b], m.r2, m.take_ticks)
+        log.info("model %s->%s a=%s b=%s flow=%s r2=%.3f take=%s", m.leader, m.follower,
+                 [round(x, 3) for x in m.a], [round(x, 3) for x in m.b], [f"{x:.2e}" for x in m.c], m.r2, m.take_ticks)
 
     p = Params(take_ticks=a.take_ticks, take_size=a.take_size, quote=not a.no_quote, half_spread_ticks=a.half_spread,
                quote_size=a.quote_size, max_pos=a.max_pos, hedge=a.hedge, dry_run=a.dry_run)
@@ -304,14 +332,25 @@ def main():
         while time.time() < end:
             if a.mock:
                 ex.e.step()
-            bot.step()
+            if not ex.ensure_connected():
+                time.sleep(2)
+                continue
+            try:
+                bot.step()
+            except Exception:   # one bad call must never kill the bot; log and keep going
+                log.exception("step failed")
+                bot.shutdown(); bot.resting.clear()   # cancel everything, requote from scratch next loop
+                time.sleep(0.5)
             if time.time() - last_log > 5:
                 last_log = time.time()
-                if bot.rec:
-                    bot.rec.log_pnl(ex.e)
-                pos = ex.positions()
-                log.info("pnl=%s pos=%s signals=%d takes=%d blocked=%d", ex.pnl(),
-                         {s: pos.get(s, 0) for s in bot.stocks}, bot.signals, bot.takes, ex.rejected)
+                try:
+                    if bot.rec:
+                        bot.rec.log_pnl(ex.e)
+                    pos = ex.positions()
+                    log.info("pnl=%s pos=%s signals=%d takes=%d blocked=%d errors=%d", ex.pnl(),
+                             {s: pos.get(s, 0) for s in bot.stocks}, bot.signals, bot.takes, ex.rejected, ex.errors)
+                except Exception as e:
+                    log.warning("status log failed: %s", e)
             if not a.mock:
                 time.sleep(p.loop_sleep)
     except KeyboardInterrupt:
@@ -321,7 +360,10 @@ def main():
         if a.flatten_on_exit and not a.dry_run:
             for s in bot.stocks:
                 ex.flatten(s)
-        log.info("final pnl=%s pos=%s", ex.pnl(), ex.positions())
+        try:
+            log.info("final pnl=%s pos=%s", ex.pnl(), ex.positions())
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

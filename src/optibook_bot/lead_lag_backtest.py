@@ -10,8 +10,10 @@ Steps per pair:
  3. On the rest (out of sample): whenever fair - ask >= thr ticks, "buy" at the ask `delay` bars later
     (sell symmetric), with a cooldown; report markouts = mid h seconds later - fill price, in ticks.
     Markouts are after paying the spread, so a positive 5s markout is real edge if we can get the fill.
- 4. Pick the threshold with the best total markout at the model horizon (>= --min-trades), refit on all data,
-    save. Pairs with no profitable threshold get take_ticks=99 (takes off, quoting only).
+ 4. Pick the threshold with the best total markout at the model horizon among those with >= --min-trades
+    trades and >= --min-hit winners, refit on all data, save. Pairs with none get take_ticks=99 (quote only).
+ If ticks.csv exists, a variant with the follower's signed trade flow (last --flow-lags seconds) is also fitted
+ and kept when it backtests better.
 Not simulated: passive quote fills, queue position, our own impact. Treat results as an upper bound and size small.
 """
 from __future__ import annotations
@@ -22,7 +24,7 @@ import numpy as np
 import pandas as pd
 
 from . import config
-from .explore import _read
+from .explore import _read, freq_seconds
 from .lead_lag import DEFAULT_PAIRS, DEFAULT_PARAMS_FILE, PairModel, save_models
 
 THRESHOLDS = (0.0, 0.1, 0.2, 0.3, 0.5, 0.75, 1.0, 1.5)
@@ -41,27 +43,40 @@ def microprice_frame(books: pd.DataFrame) -> pd.DataFrame:
     return b
 
 
-def make_grid(books: pd.DataFrame, freq: str = "250ms") -> dict[str, pd.DataFrame]:
-    """{'micro','mid','bid','ask'} -> DataFrame(index=time grid, columns=instruments), forward-filled."""
+def make_grid(books: pd.DataFrame, freq: str = "250ms", ticks: pd.DataFrame | None = None) -> dict[str, pd.DataFrame]:
+    """{'micro','mid','bid','ask'[,'cumflow']} -> DataFrame(index=time grid, columns=instruments), forward-filled.
+    cumflow = cumulative signed aggressor volume (buy - sell) from ticks.csv."""
     b = microprice_frame(books)
     out = {}
     for f in ("micro", "mid", "bid", "ask"):
         piv = b.pivot_table(index="ts", columns="instrument", values=f, aggfunc="last")
         out[f] = piv.resample(freq).last().ffill()
     first = max(out["micro"][c].first_valid_index() for c in out["micro"].columns)
-    return {k: v.loc[first:] for k, v in out.items()}
+    out = {k: v.loc[first:] for k, v in out.items()}
+    if ticks is not None and not ticks.empty:
+        t = ticks.copy()
+        t["volume"] = pd.to_numeric(t.volume, errors="coerce").fillna(0)
+        t["signed"] = np.where(t.aggressor == "bid", t.volume, -t.volume)
+        flow = t.pivot_table(index="ts", columns="instrument", values="signed", aggfunc="sum").resample(freq).sum()
+        idx = out["micro"].index
+        flow = flow.reindex(idx.union(flow.index)).fillna(0).cumsum().reindex(idx).ffill().fillna(0)
+        out["cumflow"] = flow.reindex(columns=out["micro"].columns, fill_value=0.0)
+    return out
 
 
 def _bars(seconds: float, freq_s: float) -> int:
     return max(1, int(round(seconds / freq_s)))
 
 
-def design(logm: pd.DataFrame, m: PairModel, freq_s: float) -> np.ndarray:
+def design(logm: pd.DataFrame, m: PairModel, freq_s: float, cumflow: pd.DataFrame | None = None) -> np.ndarray:
     """Feature matrix with exactly the bucket definition PairModel.features uses live."""
     sb = _bars(m.step, freq_s)
     cols = []
-    for coefs, s in ((m.a, m.leader), (m.b, m.follower)):
-        x = logm[s].to_numpy(float)
+    series = [(m.a, logm[m.leader]), (m.b, logm[m.follower])]
+    if m.c:
+        series.append((m.c, cumflow[m.follower]))
+    for coefs, ser in series:
+        x = ser.to_numpy(float)
         for k in range(1, len(coefs) + 1):
             hi, lo = np.roll(x, (k - 1) * sb), np.roll(x, k * sb)
             c = hi - lo
@@ -79,16 +94,21 @@ def target(logm: pd.DataFrame, follower: str, horizon_s: float, freq_s: float) -
 
 
 def fit_pair(logm: pd.DataFrame, leader: str, follower: str, lags: int = 5, own_lags: int = 3,
-             step_s: float = 1.0, horizon_s: float = 5.0, freq_s: float = 0.25) -> PairModel:
-    m = PairModel(leader, follower, a=[0.0] * lags, b=[0.0] * own_lags, step=step_s, horizon=horizon_s)
-    X, y = design(logm, m, freq_s), target(logm, follower, horizon_s, freq_s)
+             step_s: float = 1.0, horizon_s: float = 5.0, freq_s: float = 0.25,
+             cumflow: pd.DataFrame | None = None, flow_lags: int = 0) -> PairModel:
+    if cumflow is None:
+        flow_lags = 0
+    m = PairModel(leader, follower, a=[0.0] * lags, b=[0.0] * own_lags, c=[0.0] * flow_lags,
+                  step=step_s, horizon=horizon_s)
+    X, y = design(logm, m, freq_s, cumflow), target(logm, follower, horizon_s, freq_s)
     ok = np.isfinite(X).all(axis=1) & np.isfinite(y)
     X, y = X[ok], y[ok]
     if len(y) < 50:
         raise ValueError(f"not enough data to fit {leader}->{follower}: {len(y)} rows")
     coef, *_ = np.linalg.lstsq(X, y, rcond=None)
     resid = y - X @ coef
-    m.a, m.b = [float(c) for c in coef[:lags]], [float(c) for c in coef[lags:]]
+    coef = [float(c) for c in coef]
+    m.a, m.b, m.c = coef[:lags], coef[lags:lags + own_lags], coef[lags + own_lags:]
     m.r2 = float(1 - resid.var() / y.var()) if y.var() > 0 else 0.0
     m.n = int(len(y))
     # contemporaneous 1-step beta for hedging
@@ -104,7 +124,7 @@ def backtest_pair(grid: dict[str, pd.DataFrame], m: PairModel, freq_s: float, st
                   thresholds=THRESHOLDS, delay: int = 1, cooldown_s: float = 1.0) -> pd.DataFrame:
     """Out-of-sample IOC takes from bar `start` on. One row per threshold, markouts in ticks per share."""
     logm = np.log(grid["micro"])
-    pred = design(logm, m, freq_s) @ np.array(list(m.a) + list(m.b))
+    pred = design(logm, m, freq_s, grid.get("cumflow")) @ np.array(list(m.a) + list(m.b) + list(m.c))
     f = m.follower
     micro, mid = grid["micro"][f].to_numpy(float), grid["mid"][f].to_numpy(float)
     bid, ask = grid["bid"][f].to_numpy(float), grid["ask"][f].to_numpy(float)
@@ -137,32 +157,66 @@ def backtest_pair(grid: dict[str, pd.DataFrame], m: PairModel, freq_s: float, st
     return pd.DataFrame(rows)
 
 
-def run(books: pd.DataFrame, pairs=DEFAULT_PAIRS, freq: str = "250ms", train: float = 0.5, delay: int = 1,
-        min_trades: int = 10, verbose: bool = True, **fit_kw) -> list[PairModel]:
-    grid = make_grid(books, freq)
-    freq_s = pd.Timedelta(freq).total_seconds()
+def oos_r2(grid, m: PairModel, freq_s: float, start: int) -> float:
+    """Out-of-sample R^2 of a model fitted before bar `start` (negative = worse than predicting 0)."""
     logm = np.log(grid["micro"])
+    pred = design(logm, m, freq_s, grid.get("cumflow")) @ np.array(list(m.a) + list(m.b) + list(m.c))
+    y = target(logm, m.follower, m.horizon, freq_s)
+    ok = np.isfinite(pred) & np.isfinite(y)
+    ok[:start] = False
+    return float(1 - ((y[ok] - pred[ok]) ** 2).sum() / (y[ok] ** 2).sum()) if ok.any() and (y[ok] ** 2).sum() > 0 else 0.0
+
+
+def pick_threshold(res: pd.DataFrame, min_trades: int, min_hit: float) -> float:
+    """Best total markout among thresholds with enough trades AND a majority of winners
+    (a few lucky outliers must not decide it)."""
+    good = res[(res.trades >= min_trades) & (res.total_ticks > 0) & (res.hit5s >= min_hit)]
+    return float(good.loc[good.total_ticks.idxmax(), "thr_ticks"]) if len(good) else TAKES_OFF
+
+
+def run(books: pd.DataFrame, pairs=DEFAULT_PAIRS, freq: str = "250ms", train: float = 0.5, delay: int = 1,
+        min_trades: int = 20, min_hit: float = 0.5, ticks: pd.DataFrame | None = None, flow_lags: int = 2,
+        verbose: bool = True, **fit_kw) -> list[PairModel]:
+    grid = make_grid(books, freq, ticks)
+    freq_s = freq_seconds(freq)
+    logm = np.log(grid["micro"])
+    cumflow = grid.get("cumflow")
     split = int(len(logm) * train)
     if verbose:
-        print(f"{len(logm)} bars of {freq} ({len(logm) * freq_s / 60:.0f} min); train on first {train:.0%}, test on rest")
+        print(f"{len(logm)} bars of {freq} ({len(logm) * freq_s / 60:.0f} min); train on first {train:.0%}, test on rest"
+              + ("; trade flow available" if cumflow is not None else "; no ticks.csv -> no flow signal"))
+    variants = [0] + ([flow_lags] if cumflow is not None and flow_lags > 0 else [])
     models = []
     for leader, follower in pairs:
         if leader not in logm or follower not in logm:
             print(f"skip {leader}->{follower}: not in data")
             continue
-        m_train = fit_pair(logm.iloc[:split], leader, follower, freq_s=freq_s, **fit_kw)
-        res = backtest_pair(grid, m_train, freq_s, start=split, delay=delay)
-        good = res[(res.trades >= min_trades) & (res.total_ticks > 0)]
-        best = float(good.loc[good.total_ticks.idxmax(), "thr_ticks"]) if len(good) else TAKES_OFF
-        m = fit_pair(logm, leader, follower, freq_s=freq_s, **fit_kw)   # final coefficients use all data
+        tried = []
+        for fl in variants:
+            cf = cumflow.iloc[:split] if cumflow is not None else None
+            m_train = fit_pair(logm.iloc[:split], leader, follower, freq_s=freq_s, cumflow=cf, flow_lags=fl, **fit_kw)
+            res = backtest_pair(grid, m_train, freq_s, start=split, delay=delay)
+            thr = pick_threshold(res, min_trades, min_hit)
+            score = float(res.loc[res.thr_ticks == thr, "total_ticks"].iloc[0]) if thr != TAKES_OFF else 0.0
+            tried.append((score, -fl, fl, m_train, res, thr, oos_r2(grid, m_train, freq_s, split)))
+        score, _, fl, m_train, res, best, r2_test = max(tried, key=lambda x: (x[0], x[1]))
+        m = fit_pair(logm, leader, follower, freq_s=freq_s, cumflow=cumflow, flow_lags=fl, **fit_kw)  # all data
         m.take_ticks = best
         models.append(m)
         if verbose:
-            print(f"\n=== {leader} -> {follower}  (train r2={m_train.r2:.3f}, all-data r2={m.r2:.3f}, "
+            print(f"\n=== {leader} -> {follower}  (r2 train={m_train.r2:.3f}, test={r2_test:.3f}, all={m.r2:.3f}; "
                   f"beta_now={m.beta_now:.2f})")
-            print("   a (leader, 1s..):", np.round(m.a, 3), "  b (own):", np.round(m.b, 3))
+            if len(tried) > 1:
+                for sc, _, f_, mt, _, th, r2t in tried:
+                    print(f"   variant flow_lags={f_}: test r2={r2t:.3f}, take_ticks={th}, total={sc:.1f} ticks/share"
+                          + ("   <- chosen" if f_ == fl else ""))
+            print("   a (leader, 1s..):", np.round(m.a, 3), "  b (own):", np.round(m.b, 3),
+                  "  flow:", [f"{x:.2e}" for x in m.c])
             print(res.round(3).to_string(index=False))
-            print(f"   -> take_ticks = {best}" + ("  (no profitable threshold: takes OFF, quote only)" if best == TAKES_OFF else ""))
+            print(f"   -> take_ticks = {best}" + (f"  (no threshold with >= {min_trades} trades and hit >= {min_hit:.0%}: "
+                                                   "takes OFF, quote only)" if best == TAKES_OFF else ""))
+            if r2_test < 0.02:
+                print("   WARNING: out-of-sample r2 is tiny -> relationship unstable; keep size small or skip this pair")
     return models
 
 
@@ -170,7 +224,7 @@ def fit_from_folder(folder: str = "exports", **kw) -> list[PairModel]:
     books = _read(Path(folder), "books.csv")
     if books is None or books.empty:
         raise SystemExit(f"No {folder}/books.csv - record data first.")
-    return run(books, **kw)
+    return run(books, ticks=_read(Path(folder), "ticks.csv"), **kw)
 
 
 def main():
@@ -183,12 +237,16 @@ def main():
     ap.add_argument("--horizon", type=float, default=5.0)
     ap.add_argument("--lags", type=int, default=5)
     ap.add_argument("--own-lags", type=int, default=3)
+    ap.add_argument("--flow-lags", type=int, default=2, help="seconds of follower trade flow to try as a feature (0 = off)")
+    ap.add_argument("--min-trades", type=int, default=20)
+    ap.add_argument("--min-hit", type=float, default=0.5, help="min share of winning takes (5s) to enable takes")
     ap.add_argument("--pairs", nargs="*", default=None, help="e.g. NVDA:SNDK AVGO:NBIS")
     a = ap.parse_args()
     pd.set_option("display.width", 160)
     pairs = [tuple(x.upper().split(":")) for x in a.pairs] if a.pairs else DEFAULT_PAIRS
     models = fit_from_folder(a.folder, pairs=pairs, freq=a.freq, train=a.train, delay=a.delay,
-                             horizon_s=a.horizon, lags=a.lags, own_lags=a.own_lags)
+                             horizon_s=a.horizon, lags=a.lags, own_lags=a.own_lags,
+                             flow_lags=a.flow_lags, min_trades=a.min_trades, min_hit=a.min_hit)
     save_models(models, a.out)
     print(f"\nsaved {a.out}")
 

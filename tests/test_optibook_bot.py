@@ -78,3 +78,28 @@ def test_news_mapping():
     assert tickers_in("Nvidia and CoreWeave sign a deal") == ["CRWV", "NVDA"]
     assert signals("Micron beats estimates, raises guidance")["MU"] > 0
     assert signals("Broadcom misses, guidance cut")["AVGO"] < 0
+
+
+def test_take_through_own_quote_cancels_it_instead_of_self_trading():
+    ex = _safe()
+    bid, ask = ex.best("NVDA")
+    q = ex.insert("NVDA", "ask", ask, 5)                    # our resting ask at the best ask
+    assert q is not None
+    assert ex.insert("NVDA", "bid", ask, 5, "ioc") is not None   # would self-trade -> our ask is pulled first
+    assert q not in ex.outstanding("NVDA")
+    assert ex.errors == 0
+
+
+def test_order_exceptions_never_raise_and_shutdown_survives_disconnect():
+    ex = _safe()
+    ex.e.insert_order = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
+    assert ex.insert("AMD", "bid", 1.0, 1) is None and ex.errors == 1
+    ex.e.disconnect()
+    ex.e.connect = lambda: None                              # reconnect fails
+    ex.shutdown(config.STOCKS)                               # must not raise
+
+
+def test_ensure_connected_reconnects():
+    ex = _safe()
+    ex.e.disconnect()
+    assert ex.ensure_connected() and ex.e.is_connected()

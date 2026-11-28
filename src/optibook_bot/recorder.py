@@ -60,8 +60,9 @@ class Recorder:
             self.out.export({k: [v] for k, v in HEADERS.items()})  # header rows (with a timestamp col)
 
     def snapshot(self, raw) -> dict:
-        """raw = underlying optibook client (SafeExchange.e). Returns the new feed posts for strategies."""
+        """raw = underlying optibook client (SafeExchange.e). Returns new feed posts and public trade ticks for strategies."""
         rows = {k: [] for k in HEADERS}
+        ticks: dict[str, list] = {}
         for s in config.STOCKS:
             b = raw.get_last_price_book(s)
             if b is not None and b.bids and b.asks:
@@ -71,7 +72,8 @@ class Recorder:
                     rows["books.csv"].append([s, *key,
                                               b.bids[1].price if len(b.bids) > 1 else "",
                                               b.asks[1].price if len(b.asks) > 1 else ""])
-            for t in raw.poll_new_trade_ticks(s):
+            ticks[s] = raw.poll_new_trade_ticks(s)
+            for t in ticks[s]:
                 rows["ticks.csv"].append([s, t.price, t.volume, t.aggressor_side, t.buyer, t.seller])
             for t in raw.poll_new_trades(s):
                 rows["fills.csv"].append([s, t.side, t.price, t.volume, t.order_id])
@@ -81,7 +83,7 @@ class Recorder:
         rows = {k: v for k, v in rows.items() if v}
         if rows:
             self.out.export(rows)
-        return {"posts": posts}
+        return {"posts": posts, "ticks": ticks}
 
     def log_pnl(self, raw):
         try:

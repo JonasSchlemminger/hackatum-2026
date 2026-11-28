@@ -11,6 +11,7 @@ Prints, per question, the numbers you need to decide which strategy to build:
 """
 from __future__ import annotations
 import argparse
+import re
 from pathlib import Path
 
 import numpy as np
@@ -61,6 +62,15 @@ def lead_lag(rets: pd.DataFrame, max_lag: int = 5) -> pd.DataFrame:
     return df.reindex(df["corr"].abs().sort_values(ascending=False).index).head(15).round(3)
 
 
+def freq_seconds(freq: str) -> float:
+    """'250ms' / '1s' / '2min' -> seconds. Plain parser: pd.Timedelta triggers numpy 'generic unit' warnings on some versions."""
+    m = re.fullmatch(r"\s*([\d.]+)\s*(ms|s|sec|min|m)?\s*", str(freq))
+    if not m:
+        raise ValueError(f"cannot parse frequency {freq!r}")
+    unit = {"ms": 1e-3, "s": 1.0, "sec": 1.0, "min": 60.0, "m": 60.0, None: 1.0}[m.group(2)]
+    return float(m.group(1)) * unit
+
+
 def fwd_return(series: pd.Series, n: int) -> pd.Series:
     """series[t+n]/series[t] - 1 on plain numpy arrays (no index/timedelta arithmetic -> no numpy warnings)."""
     v = series.to_numpy(dtype=float)
@@ -74,7 +84,7 @@ def flow_table(ticks: pd.DataFrame, m: pd.DataFrame, horizon: str = "5s", freq: 
     t = ticks.copy()
     t["volume"] = pd.to_numeric(t.volume, errors="coerce")
     t["signed"] = np.where(t.aggressor == "bid", t.volume, -t.volume)
-    n = max(1, int(round(pd.Timedelta(horizon) / pd.Timedelta(freq))))   # bars, not seconds
+    n = max(1, int(round(freq_seconds(horizon) / freq_seconds(freq))))   # bars, not seconds
     out = []
     for s, g in t.groupby("instrument"):
         if s not in m:

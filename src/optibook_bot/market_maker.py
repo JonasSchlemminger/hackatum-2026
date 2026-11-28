@@ -113,8 +113,7 @@ class MarketMaker:
                 self.sync_side(s, side, tg.get(side), live)
 
     def shutdown(self):
-        for s in self.stocks:
-            self.ex.delete_all(s)
+        self.ex.shutdown(self.stocks)
 
 
 def _on_sigterm(*_):
@@ -141,7 +140,15 @@ def main():
         while time.time() < end:
             if hasattr(ex.e, "step"):
                 ex.e.step()            # advance the mock market
-            mm.step()
+            if not ex.ensure_connected():
+                time.sleep(2)
+                continue
+            try:
+                mm.step()
+            except Exception:
+                log.exception("step failed")
+                mm.shutdown(); mm.resting.clear()
+                time.sleep(0.5)
             if time.time() - last_log > 5:
                 last_log = time.time()
                 if mm.rec:

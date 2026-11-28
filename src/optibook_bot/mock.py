@@ -118,6 +118,11 @@ class MockExchange:
     def get_outstanding_orders(self, s): return dict(self.orders[s])
 
     def insert_order(self, s, *, price, volume, side, order_type="limit"):
+        if not self.connected:
+            raise AssertionError("Cannot call function until connected. Call connect() first")
+        for o in self.orders[s].values():   # like the real exchange: self-trades raise
+            if (side == "bid" and o.side == "ask" and o.price <= price) or (side == "ask" and o.side == "bid" and o.price >= price):
+                raise RuntimeError("remote exception: Order canceled because it would lead to a self-trade")
         oid = next(self.ids)
         book = self.get_last_price_book(s)
         crosses = (side == "bid" and price >= book.asks[0].price) or (side == "ask" and price <= book.bids[0].price)

@@ -116,3 +116,42 @@ def test_fwd_return_no_warning():
         warnings.simplefilter("error")
         r = fwd_return(s, 2)
     assert r.iloc[0] == pytest.approx(3.0) and np.isnan(r.iloc[-1])
+
+
+def test_flow_history_buckets():
+    from src.optibook_bot.lead_lag import FlowHistory, signed_volume
+    from types import SimpleNamespace as NS
+    f = FlowHistory()
+    f.add(0.5, signed_volume([NS(volume=10, aggressor_side="bid"), NS(volume=3, aggressor_side="ask")]))
+    f.add(1.5, -4)
+    assert f.at(0) == 0 and f.at(1.0) == 7 and f.at(2.0) == 3
+    m = PairModel("NVDA", "SNDK", a=[0.0], b=[0.0], c=[1e-5, 0.0])
+    assert m.predict(lambda t: 0.0, lambda t: 0.0, 2.0, f.at) == pytest.approx(1e-5 * (3 - 7))
+
+
+def test_backtest_picks_flow_variant_when_flow_predicts():
+    rng = np.random.default_rng(0)
+    n, t0 = 3000, pd.Timestamp("2026-11-28 10:00", tz="UTC")
+    flow = rng.normal(0, 30, n).round()
+    lead = 100 * np.exp(np.cumsum(rng.normal(0, 5e-4, n)))
+    r_f = np.r_[0, 0, 2e-4 * flow[:-2]] + rng.normal(0, 5e-4, n)        # follower moves 2s after the flow
+    foll = 70 * np.exp(np.cumsum(r_f))
+    books, ticks = [], []
+    for i in range(n):
+        ts = t0 + pd.Timedelta(seconds=i)
+        for s, p in (("NVDA", lead[i]), ("SNDK", foll[i])):
+            books.append(dict(ts=ts, instrument=s, bid=p - 0.05, bid_vol=10, ask=p + 0.05, ask_vol=10))
+        if flow[i]:
+            ticks.append(dict(ts=ts + pd.Timedelta(milliseconds=500), instrument="SNDK", price=foll[i],
+                              volume=abs(flow[i]), aggressor="bid" if flow[i] > 0 else "ask", buyer="", seller=""))
+    m, = run(pd.DataFrame(books), pairs=[("NVDA", "SNDK")], freq="1s", ticks=pd.DataFrame(ticks), verbose=False)
+    assert len(m.c) == 2 and m.c[0] > 0 and m.take_ticks != TAKES_OFF
+
+
+def test_strategy_runs_with_flow_model(models):
+    m = PairModel("NVDA", "SNDK", a=[0.5, 0.5, 0.5], b=[-0.2], c=[1e-5, 0.0], take_ticks=0.2)
+    bot, ex = _bot([m])
+    for _ in range(200):
+        ex.e.step(); bot.step()
+    assert bot.takes > 0
+    assert bot.flow["SNDK"].v                     # our own IOC fills show up as public ticks in the mock
