@@ -14,6 +14,7 @@ A setting is worth trading only if net > 0 in BOTH halves of the data with enoug
 """
 from __future__ import annotations
 import argparse
+import logging
 from pathlib import Path
 
 import numpy as np
@@ -25,6 +26,7 @@ from .lead_lag_backtest import make_grid
 from .stat_arb import DEFAULT_PAIRS, rolling_z
 
 HORIZONS_S = (1, 5, 15, 30, 60)
+log = logging.getLogger("disloc")
 
 
 def jump_events(mid: np.ndarray, j_ticks: float, bars_1s: int, cooldown: int):
@@ -135,3 +137,79 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# ----------------------------------------------------------------------------- live: pair dislocation trader
+class Dislocation:
+    """Live version of section B for one pair (A, B): sample microprices once per second, z from the last `window`
+    seconds (same math as the backtest). When z jumps >= dz within 2 s to |z| >= z_min: IOC the spread back
+    (A: size shares, B: hedge size*beta*P_A/P_B, opposite sign), hold `hold_s` seconds, then IOC the same
+    quantities back. Trades are deltas on top of whatever other strategies hold, so position sharing is safe;
+    SafeExchange still enforces +-100 / outstanding limits and pulls our own crossing quotes (no self-trades)."""
+
+    def __init__(self, ex, a: str, b: str, window: int = 300, dz: float = 3.0, z_min: float = 3.0,
+                 hold_s: float = 30.0, size: int = 5, cooldown_s: float = 10.0, dry_run: bool = False):
+        from collections import deque
+        self.ex, self.a, self.b = ex, a, b
+        self.window, self.dz, self.z_min, self.hold_s, self.size = window, dz, z_min, hold_s, size
+        self.cooldown_s, self.dry_run = cooldown_s, dry_run
+        self.ha, self.hb = deque(maxlen=window + 1), deque(maxlen=window + 1)
+        self.zs = deque(maxlen=3)
+        self.last_sample = -1e9
+        self.open = None          # dict(qa, qb, until)
+        self.last_entry = -1e9
+        self.trades = 0
+        self.stocks = [a, b]
+
+    def _ioc(self, s, qty, books):
+        if qty == 0 or s not in books:
+            return 0
+        side, lvl = ("bid", books[s].asks[0]) if qty > 0 else ("ask", books[s].bids[0])
+        vol = int(min(abs(qty), max(lvl.volume, 0)))
+        if vol <= 0:
+            return 0
+        log.info("DISLOC IOC %s %s %d @ %.2f%s", s, side, vol, lvl.price, " (dry-run)" if self.dry_run else "")
+        if self.dry_run:
+            return int(np.sign(qty)) * vol
+        before = self.ex.positions().get(s, 0)
+        if self.ex.insert(s, side, lvl.price, vol, "ioc") is None:
+            return 0
+        self.trades += 1
+        # record what actually filled (an IOC can miss if the book moved); never assume more than we got
+        got = self.ex.positions().get(s, 0) - before
+        return got if np.sign(got) == np.sign(qty) else 0
+
+    def step(self, now: float, books: dict, micros: dict) -> None:
+        import math
+        from .stat_arb import z_live
+        if self.open and now >= self.open["until"]:
+            ga = self._ioc(self.a, -self.open["qa"], books)
+            gb = self._ioc(self.b, -self.open["qb"], books)
+            self.open["qa"] += ga; self.open["qb"] += gb
+            if self.open["qa"] == 0 and self.open["qb"] == 0:
+                log.info("DISLOC exit %s/%s done", self.a, self.b)
+                self.open = None
+            else:
+                self.open["until"] = now + 0.5        # retry the remainder shortly
+        if now - self.last_sample < 1.0 or self.a not in micros or self.b not in micros:
+            return
+        self.last_sample = now
+        self.ha.append(math.log(micros[self.a])); self.hb.append(math.log(micros[self.b]))
+        if len(self.ha) < self.ha.maxlen:
+            return
+        beta, z = z_live(list(self.ha), list(self.hb))
+        if z is None or beta is None:
+            return
+        self.zs.append(z)
+        if self.open or len(self.zs) < 3 or now - self.last_entry < self.cooldown_s:
+            return
+        if abs(z - self.zs[0]) >= self.dz and abs(z) >= self.z_min:
+            want = -1 if z > 0 else 1
+            qa = want * self.size
+            qb = -want * int(round(self.size * beta * micros[self.a] / micros[self.b]))
+            log.info("DISLOC %s/%s z %.2f -> %.2f beta=%.2f: %s %d %s, %s %d %s", self.a, self.b, self.zs[0], z, beta,
+                     "buy" if qa > 0 else "sell", abs(qa), self.a, "buy" if qb > 0 else "sell", abs(qb), self.b)
+            self.last_entry = now
+            ga, gb = self._ioc(self.a, qa, books), self._ioc(self.b, qb, books)
+            if ga or gb:
+                self.open = {"qa": ga, "qb": gb, "until": now + self.hold_s}

@@ -445,6 +445,10 @@ def main():
     ap.add_argument("--rate", type=int, default=config.SAFE_RATE,
                     help=f"our request limit per second (default {config.SAFE_RATE}; exchange disconnects above "
                          f"{config.EXCHANGE_RATE_LIMIT}, capped at 22)")
+    ap.add_argument("--dislocation", default=None, help="add-on: trade pair-spread jumps back, e.g. SNDK:NVDA")
+    ap.add_argument("--disl-dz", type=float, default=3.0)
+    ap.add_argument("--disl-hold", type=float, default=30.0, help="seconds to hold before closing")
+    ap.add_argument("--disl-size", type=int, default=5)
     ap.add_argument("--flatten-on-exit", action="store_true", help="IOC out of all positions on stop (max 5 ticks slippage)")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
@@ -504,6 +508,12 @@ def main():
             log.warning("initial rolling refit failed: %s", e)
     signal.signal(signal.SIGTERM, _on_sigterm)   # `pkill -f optibook_bot` cancels our orders like Ctrl-C
     sa = None
+    dl = None
+    if a.dislocation:
+        from .jumps import Dislocation
+        da, db = a.dislocation.upper().split(":")
+        dl = Dislocation(ex, da, db, dz=a.disl_dz, hold_s=a.disl_hold, size=a.disl_size, dry_run=a.dry_run)
+        log.info("dislocation trader on %s/%s dz=%.1f hold=%.0fs size=%d", da, db, a.disl_dz, a.disl_hold, a.disl_size)
     if a.stat_arb:
         from .stat_arb import StatArb, load_specs
         want = {tuple(x.upper().split(":")) for x in a.stat_arb}
@@ -526,6 +536,10 @@ def main():
                 continue
             try:
                 bot.step()
+                for addon in (x for x in (dl,) if x):
+                    books = {s: ex.book(s) for s in addon.stocks}
+                    books = {s: b for s, b in books.items() if b is not None and b.bids and b.asks}
+                    addon.step(clock(), books, {s: microprice(b) for s, b in books.items()})
                 if sa:
                     books = {s: ex.book(s) for s in sa.stocks}
                     books = {s: b for s, b in books.items() if b is not None and b.bids and b.asks}

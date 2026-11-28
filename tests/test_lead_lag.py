@@ -379,3 +379,24 @@ def test_jumps_detects_reverting_jumps(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["jumps", "--folder", str(tmp_path)])
     jumps.main()
     assert "SINGLE-STOCK JUMPS" in capsys.readouterr().out
+
+
+def test_dislocation_enters_on_z_jump_and_exits_after_hold():
+    from src.optibook_bot.jumps import Dislocation
+    from src.optibook_bot.market_maker import microprice
+    e = MockExchange(seed=4); e.connect()
+    ex = SafeExchange(e, limiter=RateLimiter(1000, clock=FakeClock(), sleep=lambda d: None))
+    d = Dislocation(ex, "SNDK", "NVDA", window=60, dz=3, z_min=3, hold_s=10, size=5)
+    def tick(t):
+        books = {s: ex.book(s) for s in d.stocks}
+        d.step(float(t), books, {s: microprice(b) for s, b in books.items()})
+    for t in range(80):
+        e.step(); tick(t)
+    assert d.open is None
+    e.mid["SNDK"] *= 1.03                         # SNDK gaps up 3% vs NVDA -> z jumps -> short SNDK, long NVDA
+    tick(80)
+    assert d.open and d.open["qa"] < 0                      # NVDA hedge size depends on the mock's beta
+    assert ex.positions()["SNDK"] == -5 and ex.positions()["NVDA"] == d.open["qb"]
+    for t in range(81, 95):
+        tick(t)
+    assert d.open is None and ex.positions()["SNDK"] == 0 and ex.positions()["NVDA"] == 0
