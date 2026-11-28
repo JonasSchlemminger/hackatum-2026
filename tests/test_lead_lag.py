@@ -320,3 +320,30 @@ def test_rolling_refit_skips_pinned_follower():
         ex.e.step(); bot.step()
     by = {m.follower: m for m in bot.models}
     assert by["SNDK"] is fm and by["NBIS"].r2_test is not None
+
+
+def test_pull_follower_ask_when_leader_jumps_up():
+    m = PairModel("NVDA", "SNDK", a=[0.0], b=[0.0], take_ticks=TAKES_OFF)
+    bot, ex = _bot([m], pull_ticks=2, quote_size=5)
+    sides = lambda: {o.side for o in ex.outstanding("SNDK").values()}
+    for _ in range(50):                          # (the mock fills resting quotes randomly; wait for both sides)
+        ex.e.step(); bot.step()
+        if ex.e.t >= 5 and sides() == {"bid", "ask"}:
+            break
+    bot.pulls = 0
+    assert sides() == {"bid", "ask"}
+    ex.e.mid["NVDA"] += 0.5                      # leader jumps 5 ticks
+    ex.e.t += 0.2; bot.step()
+    assert sides() == {"bid"} and bot.pulls == 1  # stale ask pulled before it gets sniped
+    ex.e.t += 2; bot.step()                      # back after the cooldown (no new leader move)
+    assert sides() == {"bid", "ask"}
+
+
+def test_pull_off_by_default():
+    m = PairModel("NVDA", "SNDK", a=[0.0], b=[0.0], take_ticks=TAKES_OFF)
+    bot, ex = _bot([m], quote_size=5)
+    for _ in range(5):
+        ex.e.step(); bot.step()
+    ex.e.mid["NVDA"] += 0.5
+    ex.e.t += 0.2; bot.step()
+    assert bot.pulls == 0

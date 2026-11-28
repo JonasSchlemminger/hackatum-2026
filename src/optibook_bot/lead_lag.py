@@ -144,6 +144,9 @@ class Params:
     hedge_min: int = 5               # only re-hedge when the leader is off target by >= this many shares
     dry_run: bool = False            # compute + log signals, send nothing
     loop_sleep: float = 0.1
+    pull_ticks: float = 0.0          # >0: when the leader moves >= this many ticks within pull_window_s, cancel the
+    pull_window_s: float = 0.5       #     follower quote on the side about to be sniped (leader up -> pull ask)
+    pull_cooldown_s: float = 1.5     #     and keep it off this long
     rolling: bool = False            # refit on recent data while running
     rolling_window_s: float = 1200   # fit on the last 20 min ...
     refit_every_s: float = 180       # ... every 3 min; first 2/3 train, last 1/3 decides whether takes are on
@@ -166,6 +169,9 @@ class LeadLag:
         self.signals = 0
         self.takes = 0
         self.last_fair: dict[str, float] = {}
+        self.pulled: dict[tuple[str, str], float] = {}   # (stock, side) -> quote blocked until this time
+        self.pulls = 0
+        self._now = 0.0
         self.pinned: set[str] = set()            # followers whose model the rolling refit must not replace
         self.book_rows: deque = deque()          # (ts, instrument, bid, bid_vol, ask, ask_vol) for rolling refits
         self.last_refit = clock()
@@ -257,9 +263,31 @@ class LeadLag:
             bid, ask = round_tick(center - hs), round_tick(center + hs)
         bid = min(bid, round_tick(book.asks[0].price - config.TICK))
         ask = max(ask, round_tick(book.bids[0].price + config.TICK))
+        if self.pulled.get((s, "bid"), -1e9) > self._now:
+            bid = None
+        if self.pulled.get((s, "ask"), -1e9) > self._now:
+            ask = None
         live = set(self.ex.outstanding(s).keys())
-        self._sync_side(s, "bid", bid if pos < self.p.max_pos else None, live)
-        self._sync_side(s, "ask", ask if pos > -self.p.max_pos else None, live)
+        self._sync_side(s, "bid", bid if bid is not None and pos < self.p.max_pos else None, live)
+        self._sync_side(s, "ask", ask if ask is not None and pos > -self.p.max_pos else None, live)
+
+    def _update_pulls(self, m: PairModel, now: float, micros: dict) -> None:
+        """Leader jumped -> the follower quote on that side is stale and about to be sniped: pull it."""
+        if self.p.pull_ticks <= 0 or m.leader not in micros:
+            return
+        h = self.hist[m.leader]
+        l1, l0 = h.at(now), h.at(now - self.p.pull_window_s)
+        if l1 is None or l0 is None:
+            return
+        dp = (l1 - l0) * micros[m.leader]
+        if abs(dp) < self.p.pull_ticks * config.TICK - 1e-9:
+            return
+        side = "ask" if dp > 0 else "bid"
+        key = (m.follower, side)
+        if self.pulled.get(key, -1e9) <= now:
+            self.pulls += 1
+            log.info("PULL %s %s (%s moved %+.2f)", m.follower, side, m.leader, dp)
+        self.pulled[key] = now + self.p.pull_cooldown_s
 
     def _hedge(self, positions, micros):
         targets: dict[str, float] = {}
@@ -283,6 +311,7 @@ class LeadLag:
     # --- main loop body ---
     def step(self):
         now = self.clock()
+        self._now = now
         if self.rec:
             snap = self.rec.snapshot(self.ex.e)
             ticks, own = snap.get("ticks", {}), snap.get("own_trade_ids", set())
@@ -309,6 +338,7 @@ class LeadLag:
             s = m.follower
             if s not in books:
                 continue
+            self._update_pulls(m, now, micros)
             pred = m.predict(self.hist[m.leader].at, self.hist[s].at, now, self.flow[s].at)
             if pred is None:                      # not enough history yet: quote around microprice, no takes
                 if self.p.quote and not self.p.dry_run:
@@ -389,6 +419,8 @@ def main():
                     help="followers to trade with the flow-only model from --flow-file instead of lead-lag, e.g. SNDK")
     ap.add_argument("--flow-file", default="results/flow_params.json")
     ap.add_argument("--flow-take-ticks", type=float, default=None, help="force IOC threshold for --flow-model followers")
+    ap.add_argument("--pull-ticks", type=float, default=0.0,
+                    help="cancel a follower quote when its leader moves >= this many ticks in 0.5s (0 = off)")
     ap.add_argument("--flatten-on-exit", action="store_true", help="IOC out of all positions on stop (max 5 ticks slippage)")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
@@ -426,7 +458,7 @@ def main():
                  [round(x, 3) for x in m.a], [round(x, 3) for x in m.b], [f"{x:.2e}" for x in m.c], m.r2, m.take_ticks)
 
     p = Params(take_ticks=a.take_ticks, take_size=a.take_size, quote=not a.no_quote, half_spread_ticks=a.half_spread,
-               quote_size=a.quote_size, max_pos=a.max_pos, skew_ticks_per_100=a.skew, join=a.join, hedge=a.hedge, dry_run=a.dry_run,
+               quote_size=a.quote_size, max_pos=a.max_pos, skew_ticks_per_100=a.skew, join=a.join, pull_ticks=a.pull_ticks, hedge=a.hedge, dry_run=a.dry_run,
                rolling=a.rolling, rolling_window_s=a.window_min * 60, refit_every_s=a.refit_min * 60)
     bot = LeadLag(ex, models, p, record=not a.mock, clock=clock, quote_only=config.STOCKS if a.quote_all else ())
     bot.pinned = pinned
@@ -479,8 +511,8 @@ def main():
                     if bot.rec:
                         bot.rec.log_pnl(ex.e)
                     pos = ex.positions()
-                    log.info("pnl=%s pos=%s signals=%d takes=%d blocked=%d errors=%d", ex.pnl(),
-                             {s: pos.get(s, 0) for s in bot.stocks}, bot.signals, bot.takes, ex.rejected, ex.errors)
+                    log.info("pnl=%s pos=%s signals=%d takes=%d pulls=%d blocked=%d errors=%d", ex.pnl(),
+                             {s: pos.get(s, 0) for s in bot.stocks}, bot.signals, bot.takes, bot.pulls, ex.rejected, ex.errors)
                 except Exception as e:
                     log.warning("status log failed: %s", e)
             if not a.mock:
