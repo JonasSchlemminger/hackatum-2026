@@ -230,3 +230,41 @@ def test_quote_all_joins_best_on_every_stock():
     for _ in range(300):
         e.step(); bot.step()
         assert all(abs(p) <= config.POSITION_LIMIT for p in ex.positions().values())
+
+
+def test_stat_arb_backtest_and_live():
+    from src.optibook_bot import stat_arb
+    from src.optibook_bot.stat_arb import StatArb, run as sa_run
+    # cointegrated pair: A = B + mean-reverting noise (AR(1)), wide moves vs the 1-tick spread
+    rng = np.random.default_rng(2)
+    n, t0 = 3600, pd.Timestamp("2026-11-28 10:00", tz="UTC")
+    lb = np.log(100) + np.cumsum(rng.normal(0, 3e-4, n))
+    e = np.zeros(n)
+    for i in range(1, n):
+        e[i] = 0.97 * e[i - 1] + rng.normal(0, 1.5e-3)
+    la = lb + e
+    rows = []
+    for s, l in (("CRWV", la), ("MU", lb)):
+        px = np.exp(l)
+        rows += [dict(ts=t0 + pd.Timedelta(seconds=i), instrument=s, bid=round(px[i] - .05, 2), bid_vol=50,
+                      ask=round(px[i] + .05, 2), ask_vol=50) for i in range(n)]
+    spec, = sa_run(pd.DataFrame(rows), pairs=[("CRWV", "MU")], verbose=False)
+    assert spec["enabled"] and spec["net"] > 0
+    # costs matter: a pure random-walk pair must not be enabled
+    rows2 = [dict(r) for r in rows]
+    rw = np.exp(np.log(100) + np.cumsum(rng.normal(0, 3e-4, n)))
+    for r in rows2:
+        if r["instrument"] == "CRWV":
+            i = int((r["ts"] - t0).total_seconds()); r["bid"], r["ask"] = rw[i] - .05, rw[i] + .05
+    spec2, = sa_run(pd.DataFrame(rows2), pairs=[("CRWV", "MU")], verbose=False)
+    assert not spec2["enabled"]
+    # live add-on trades toward targets and respects limits
+    ex = SafeExchange(MockExchange(seed=1), limiter=RateLimiter(1000, clock=FakeClock(), sleep=lambda d: None)); ex.e.connect()
+    sa = StatArb(ex, [dict(spec, window_s=60)], size=5)
+    from src.optibook_bot.market_maker import microprice
+    for t in range(600):
+        ex.e.step()
+        books = {s: ex.book(s) for s in sa.stocks}
+        sa.step(float(t), books, {s: microprice(b) for s, b in books.items()})
+        assert all(abs(p) <= config.POSITION_LIMIT for p in ex.positions().values())
+    assert sa.trades > 0

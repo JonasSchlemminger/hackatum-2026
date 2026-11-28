@@ -373,6 +373,11 @@ def main():
                          "recent out-of-sample signal is strong")
     ap.add_argument("--window-min", type=float, default=20)
     ap.add_argument("--refit-min", type=float, default=3)
+    ap.add_argument("--stat-arb", nargs="*", default=None,
+                    help="add-on: spread mean-reversion on these pairs, e.g. NBIS:AVGO (run stat_arb backtest first)")
+    ap.add_argument("--stat-arb-file", default="results/stat_arb_params.json")
+    ap.add_argument("--stat-arb-size", type=int, default=5)
+    ap.add_argument("--stat-arb-force", action="store_true", help="trade pairs even if the backtest disabled them")
     ap.add_argument("--flatten-on-exit", action="store_true", help="IOC out of all positions on stop (max 5 ticks slippage)")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
@@ -414,6 +419,19 @@ def main():
         except Exception as e:
             log.warning("initial rolling refit failed: %s", e)
     signal.signal(signal.SIGTERM, _on_sigterm)   # `pkill -f optibook_bot` cancels our orders like Ctrl-C
+    sa = None
+    if a.stat_arb:
+        from .stat_arb import StatArb, load_specs
+        want = {tuple(x.upper().split(":")) for x in a.stat_arb}
+        specs = [s for s in load_specs(a.stat_arb_file) if (s["a"], s["b"]) in want and (s["enabled"] or a.stat_arb_force)]
+        overlap = {x for s in specs for x in (s["a"], s["b"])} & set(bot.stocks)
+        if overlap:
+            raise SystemExit(f"--stat-arb stocks {sorted(overlap)} overlap the lead-lag pairs; pick other pairs or --pairs")
+        if not specs:
+            log.warning("stat-arb: no enabled pair among %s in %s (backtest disabled them) -> not trading", a.stat_arb, a.stat_arb_file)
+        else:
+            sa = StatArb(ex, specs, size=a.stat_arb_size, dry_run=a.dry_run)
+            log.info("stat-arb on %s", [(s["a"], s["b"], s["window_s"], s["z_in"]) for s in specs])
     end, last_log = time.time() + a.seconds, 0.0
     try:
         while time.time() < end:
@@ -424,6 +442,10 @@ def main():
                 continue
             try:
                 bot.step()
+                if sa:
+                    books = {s: ex.book(s) for s in sa.stocks}
+                    books = {s: b for s, b in books.items() if b is not None and b.bids and b.asks}
+                    sa.step(clock(), books, {s: microprice(b) for s, b in books.items()})
             except Exception:   # one bad call must never kill the bot; log and keep going
                 log.exception("step failed")
                 bot.shutdown(); bot.resting.clear()   # cancel everything, requote from scratch next loop

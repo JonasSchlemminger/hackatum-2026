@@ -60,6 +60,11 @@ and >= 50 % winners; otherwise it just quotes. Logs a `REFIT` line per pair (mai
 **Warning:** `--quote-all --quote-size 20` with `--join --half-spread 0.5` flipped hourly PnL from +45 to -40 within
 minutes (picked off). Defaults are back to the original quoting (half-spread 1, nearest tick); scale up one change at a time. Watch `python -m src.optibook_bot.lead_lag_diag` section 2 (passive markouts per stock)
 and drop names that go negative.
+**Stat arb (pairs mean reversion)**: `python -m src.optibook_bot.stat_arb` backtests CRWV/MU, NBIS/AVGO, SNDK/NVDA on
+exports/ (rolling hedge ratio + z-score of the log spread, IOC at the opposite best, i.e. paying the 1-tick spread on
+both legs, 1 s latency) over windows 300/900/1800 s and z_in 1.5-3; a pair is enabled only if net positive in both
+halves of the data. Run it inside the lead-lag bot on stocks the lead-lag pairs don't use:
+`nohup python -m src.optibook_bot.lead_lag --rolling --pairs NVDA:SNDK MU:CRWV --take-size 5 --quote-size 5 --max-pos 40 --stat-arb NBIS:AVGO > ll.log 2>&1 &`
 `pkill -f optibook_bot` now cancels all our orders like Ctrl-C; positions stay unless `--flatten-on-exit` was given.
 
 ## Where to look for edge (in this order)
