@@ -359,3 +359,23 @@ def test_fast_loop_stores_history_only_on_book_change():
     assert len(bot.hist["NVDA"].t) == n and len(bot.step_ms) == 51
     ex.e.step(); bot.step()
     assert len(bot.hist["NVDA"].t) == n + 1
+
+
+def test_jumps_detects_reverting_jumps(tmp_path, monkeypatch, capsys):
+    from src.optibook_bot import jumps
+    rng = np.random.default_rng(3)
+    n, t0 = 2400, pd.Timestamp("2026-11-28 10:00", tz="UTC")
+    p = 200 + np.cumsum(rng.normal(0, 0.02, n))
+    for k in range(100, n - 100, 120):               # +3.0 jump that fully reverts over 10 s
+        p[k:k + 10] += 3.0 * (1 - np.arange(10) / 10)
+    rows = [dict(ts=t0 + pd.Timedelta(seconds=i), instrument="AVGO", bid=round(p[i] - .05, 1), bid_vol=10,
+                 ask=round(p[i] - .05, 1) + .1, ask_vol=10) for i in range(n)]
+    books = pd.DataFrame(rows)
+    df = jumps.single_stock(jumps.make_grid(books, "250ms"), 0.25, [10])
+    s = jumps.summarize_single(df)
+    assert s.loc[(10, 15), "events"] >= 10 and s.loc[(10, 15), "fade"] > 10 and s.loc[(10, 15), "cont"] < -10
+    books.to_csv(tmp_path / "books.csv", index=False)
+    import sys
+    monkeypatch.setattr(sys, "argv", ["jumps", "--folder", str(tmp_path)])
+    jumps.main()
+    assert "SINGLE-STOCK JUMPS" in capsys.readouterr().out
