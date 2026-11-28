@@ -103,3 +103,11 @@ def test_ensure_connected_reconnects():
     ex = _safe()
     ex.e.disconnect()
     assert ex.ensure_connected() and ex.e.is_connected()
+
+
+def test_rate_limiter_spaces_requests():
+    c = FakeClock(); rl = RateLimiter(15, clock=c, sleep=c.sleep)
+    stamps = []
+    for _ in range(10):
+        rl.acquire(); stamps.append(c.t)
+    assert min(b - a for a, b in zip(stamps, stamps[1:])) >= 0.5 / 15 - 1e-9

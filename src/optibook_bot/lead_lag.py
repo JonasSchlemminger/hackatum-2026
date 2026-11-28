@@ -444,7 +444,7 @@ def main():
                     help="seconds between loops (0.1 default; 0.005 = react within ~5ms of a book change)")
     ap.add_argument("--rate", type=int, default=config.SAFE_RATE,
                     help=f"our request limit per second (default {config.SAFE_RATE}; exchange disconnects above "
-                         f"{config.EXCHANGE_RATE_LIMIT}, capped at 22)")
+                         f"{config.EXCHANGE_RATE_LIMIT}; 20 got us disconnected once, capped at 18)")
     ap.add_argument("--dislocation", default=None, help="add-on: trade pair-spread jumps back, e.g. SNDK:NVDA")
     ap.add_argument("--disl-dz", type=float, default=3.0)
     ap.add_argument("--disl-hold", type=float, default=30.0, help="seconds to hold before closing")
@@ -462,7 +462,7 @@ def main():
         ex, clock = connect(), time.time
         if a.rate != config.SAFE_RATE:
             from .client import RateLimiter
-            ex.limiter = RateLimiter(max(1, min(a.rate, 22)))
+            ex.limiter = RateLimiter(max(1, min(a.rate, 18)))
             log.info("rate limit %d req/s", ex.limiter.rate)
         if a.refit or not Path(a.params).exists():
             from .lead_lag_backtest import fit_from_folder

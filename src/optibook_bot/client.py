@@ -27,14 +27,18 @@ except ImportError:  # pragma: no cover - depends on environment
 class RateLimiter:
     """Sliding-window limiter: at most `rate` requests in any 1-second window. Blocks (sleeps) when full."""
 
-    def __init__(self, rate: int = config.SAFE_RATE, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, rate: int = config.SAFE_RATE, clock=time.monotonic, sleep=time.sleep, min_gap: float | None = None):
         self.rate, self.clock, self.sleep = rate, clock, sleep
+        # also space requests out: a burst of `rate` requests in a few ms can look like > 25/s to the server
+        self.min_gap = (0.5 / rate) if min_gap is None else min_gap
         self.sent: deque[float] = deque()
         self.lock = threading.Lock()
 
     def acquire(self, n: int = 1) -> None:
         for _ in range(n):
             with self.lock:
+                if self.sent and self.clock() - self.sent[-1] < self.min_gap:   # spacing (single sleep, no loop)
+                    self.sleep(self.min_gap - (self.clock() - self.sent[-1]))
                 while True:
                     now = self.clock()
                     while self.sent and now - self.sent[0] >= 1.0:
