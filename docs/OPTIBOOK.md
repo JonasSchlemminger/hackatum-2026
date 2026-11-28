@@ -51,6 +51,11 @@ Reading the backtest table: `markNs` = average ticks earned per share N seconds 
 `take_ticks = 99` means no profitable threshold, so that pair only quotes. Refit after more data with the same command
 (the bot keeps recording into `exports/`), then restart the bot. Useful flags: `--pairs NVDA:SNDK`, `--take-ticks 0.5`,
 `--no-quote`, `--hedge` (offset follower inventory in the leader), `--max-pos 50`, `--flatten-on-exit`, `--refit`.
+**The lag regime switches** (see `python -m src.optibook_bot.lead_lag_diag`: per-15-min lag correlations, our fill
+markouts, PnL per window). So run with `--rolling`: the bot refits every 3 min on the last 20 min of its own book data
+(first 2/3 train, last 1/3 test) and turns IOC takes on for a pair only when the test part has r2 > 0.02, >= 8 trades
+and >= 50 % winners; otherwise it just quotes. Logs a `REFIT` line per pair (main lag, test r2, takes on/off).
+`nohup python -m src.optibook_bot.lead_lag --rolling --pairs NVDA:SNDK MU:CRWV --take-size 5 --quote-size 5 --max-pos 40 > ll.log 2>&1 &`
 `pkill -f optibook_bot` now cancels all our orders like Ctrl-C; positions stay unless `--flatten-on-exit` was given.
 
 ## Where to look for edge (in this order)

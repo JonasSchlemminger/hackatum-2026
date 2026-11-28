@@ -25,11 +25,10 @@ import pandas as pd
 
 from . import config
 from .explore import _read, freq_seconds
-from .lead_lag import DEFAULT_PAIRS, DEFAULT_PARAMS_FILE, PairModel, save_models
+from .lead_lag import DEFAULT_PAIRS, DEFAULT_PARAMS_FILE, TAKES_OFF, PairModel, save_models
 
 THRESHOLDS = (0.0, 0.1, 0.2, 0.3, 0.5, 0.75, 1.0, 1.5)
 MARKOUTS_S = (1, 3, 5, 10)
-TAKES_OFF = 99.0
 
 
 def microprice_frame(books: pd.DataFrame) -> pd.DataFrame:
@@ -37,6 +36,7 @@ def microprice_frame(books: pd.DataFrame) -> pd.DataFrame:
     for c in ("bid", "bid_vol", "ask", "ask_vol"):
         b[c] = pd.to_numeric(b[c], errors="coerce")
     b = b.dropna(subset=["bid", "ask"])
+    b["ts"] = pd.to_datetime(b.ts, utc=True).astype("datetime64[ns, UTC]")   # coarse (s) resolution breaks 250ms resampling
     vol = b.bid_vol + b.ask_vol
     b["micro"] = np.where(vol > 0, (b.bid * b.ask_vol + b.ask * b.bid_vol) / vol.where(vol > 0, 1), (b.bid + b.ask) / 2)
     b["mid"] = (b.bid + b.ask) / 2
@@ -55,6 +55,7 @@ def make_grid(books: pd.DataFrame, freq: str = "250ms", ticks: pd.DataFrame | No
     out = {k: v.loc[first:] for k, v in out.items()}
     if ticks is not None and not ticks.empty:
         t = ticks.copy()
+        t["ts"] = pd.to_datetime(t.ts, utc=True).astype("datetime64[ns, UTC]")
         t["volume"] = pd.to_numeric(t.volume, errors="coerce").fillna(0)
         t["signed"] = np.where(t.aggressor == "bid", t.volume, -t.volume)
         flow = t.pivot_table(index="ts", columns="instrument", values="signed", aggfunc="sum").resample(freq).sum()
@@ -203,6 +204,7 @@ def run(books: pd.DataFrame, pairs=DEFAULT_PAIRS, freq: str = "250ms", train: fl
         score, _, fl, m_train, res, best, r2_test = max(tried, key=lambda x: (x[0], x[1]))
         m = fit_pair(logm, leader, follower, freq_s=freq_s, cumflow=cumflow, flow_lags=fl, **fit_kw)  # all data
         m.take_ticks = best
+        m.r2_test = r2_test
         models.append(m)
         if verbose:
             print(f"\n=== {leader} -> {follower}  (r2 train={m_train.r2:.3f}, test={r2_test:.3f}, all={m.r2:.3f}; "

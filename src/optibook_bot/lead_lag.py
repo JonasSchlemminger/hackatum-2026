@@ -22,6 +22,8 @@ Trading, per follower:
 from __future__ import annotations
 import argparse
 import bisect
+import datetime
+from collections import deque
 import json
 import logging
 import signal
@@ -38,6 +40,7 @@ log = logging.getLogger("leadlag")
 
 DEFAULT_PAIRS = [("NVDA", "SNDK"), ("AVGO", "NBIS"), ("MU", "CRWV")]
 DEFAULT_PARAMS_FILE = "results/lead_lag_params.json"
+TAKES_OFF = 99.0                       # take_ticks value meaning "no IOC takes for this pair"
 
 
 # ----------------------------------------------------------------------------- model
@@ -53,7 +56,8 @@ class PairModel:
     beta_now: float = 0.0                   # contemporaneous log-return beta (hedge ratio)
     r2: float = 0.0
     n: int = 0
-    take_ticks: float | None = None         # picked by the backtest; CLI --take-ticks overrides
+    take_ticks: float | None = None         # picked by the backtest; CLI --take-ticks overrides (unless OFF)
+    r2_test: float | None = None            # out-of-sample r2 from the backtest / last rolling refit
 
     def features(self, lead_at, foll_at, t: float, flow_at=None):
         """Bucket differences of `value_at(t)` callables: log prices for leader/follower, cumulative signed
@@ -139,6 +143,12 @@ class Params:
     hedge_min: int = 5               # only re-hedge when the leader is off target by >= this many shares
     dry_run: bool = False            # compute + log signals, send nothing
     loop_sleep: float = 0.1
+    rolling: bool = False            # refit on recent data while running
+    rolling_window_s: float = 1200   # fit on the last 20 min ...
+    refit_every_s: float = 180       # ... every 3 min; first 2/3 train, last 1/3 decides whether takes are on
+    rolling_min_trades: int = 8
+    rolling_min_hit: float = 0.5
+    rolling_min_r2: float = 0.02
 
 
 class LeadLag:
@@ -152,6 +162,8 @@ class LeadLag:
         self.signals = 0
         self.takes = 0
         self.last_fair: dict[str, float] = {}
+        self.book_rows: deque = deque()          # (ts, instrument, bid, bid_vol, ask, ask_vol) for rolling refits
+        self.last_refit = clock()
         if record:
             from .recorder import Recorder
             self.rec = Recorder(ex.e)
@@ -159,7 +171,42 @@ class LeadLag:
             self.rec = None
 
     def take_threshold(self, m: PairModel) -> float:
+        if m.take_ticks is not None and m.take_ticks >= TAKES_OFF:
+            return TAKES_OFF                      # the backtest / rolling refit switched takes off: respect it
         return self.p.take_ticks if self.p.take_ticks is not None else (m.take_ticks or 0.3)
+
+    # --- rolling refit ---
+    def refit(self, books, now=None) -> None:
+        """Refit all pairs on `books` (DataFrame like books.csv); takes only where the last third backtests well."""
+        from .lead_lag_backtest import run
+        pairs = [(m.leader, m.follower) for m in self.models]
+        try:
+            new = run(books, pairs=pairs, freq="250ms", train=2 / 3, min_trades=self.p.rolling_min_trades,
+                      min_hit=self.p.rolling_min_hit, min_r2=self.p.rolling_min_r2, flow_lags=0, verbose=False)
+        except Exception as ex:
+            log.warning("rolling refit failed, keeping old models: %s", ex)
+            return
+        by_pair = {(m.leader, m.follower): m for m in new}
+        self.models = [by_pair.get((m.leader, m.follower), m) for m in self.models]
+        for m in self.models:
+            lag = 1 + max(range(len(m.a)), key=lambda k: abs(m.a[k])) if m.a else 0
+            log.info("REFIT %s->%s main lag %ds, r2 test=%.3f -> %s", m.leader, m.follower, lag,
+                     m.r2_test if m.r2_test is not None else float("nan"),
+                     "takes OFF" if (m.take_ticks or 0) >= TAKES_OFF else f"takes ON at {m.take_ticks} ticks")
+
+    def _maybe_refit(self, now) -> None:
+        cutoff = now - self.p.rolling_window_s
+        while self.book_rows and self.book_rows[0][0] < cutoff:
+            self.book_rows.popleft()
+        if now - self.last_refit < self.p.refit_every_s or not self.book_rows:
+            return
+        self.last_refit = now
+        if now - self.book_rows[0][0] < 0.5 * self.p.rolling_window_s:
+            return                                # not enough history yet
+        import pandas as pd
+        df = pd.DataFrame(list(self.book_rows), columns=["ts", "instrument", "bid", "bid_vol", "ask", "ask_vol"])
+        df["ts"] = pd.to_datetime(df.ts, unit="s", utc=True)
+        self.refit(df, now)
 
     # --- pieces ---
     def _take(self, s, side, price, avail, pos, now):
@@ -237,6 +284,10 @@ class LeadLag:
                 continue
             books[s], micros[s] = b, microprice(b)
             self.hist[s].add(now, micros[s])
+            if self.p.rolling:
+                self.book_rows.append((now, s, b.bids[0].price, b.bids[0].volume, b.asks[0].price, b.asks[0].volume))
+        if self.p.rolling:
+            self._maybe_refit(now)
         positions = self.ex.positions()
         for m in self.models:
             s = m.follower
@@ -298,6 +349,11 @@ def main():
     ap.add_argument("--max-pos", type=int, default=Params.max_pos)
     ap.add_argument("--hedge", action="store_true")
     ap.add_argument("--dry-run", action="store_true", help="log signals, send no orders")
+    ap.add_argument("--rolling", action="store_true",
+                    help="refit on the last --window-min minutes every --refit-min minutes; takes only when the "
+                         "recent out-of-sample signal is strong")
+    ap.add_argument("--window-min", type=float, default=20)
+    ap.add_argument("--refit-min", type=float, default=3)
     ap.add_argument("--flatten-on-exit", action="store_true", help="IOC out of all positions on stop (max 5 ticks slippage)")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
@@ -324,8 +380,20 @@ def main():
                  [round(x, 3) for x in m.a], [round(x, 3) for x in m.b], [f"{x:.2e}" for x in m.c], m.r2, m.take_ticks)
 
     p = Params(take_ticks=a.take_ticks, take_size=a.take_size, quote=not a.no_quote, half_spread_ticks=a.half_spread,
-               quote_size=a.quote_size, max_pos=a.max_pos, hedge=a.hedge, dry_run=a.dry_run)
+               quote_size=a.quote_size, max_pos=a.max_pos, hedge=a.hedge, dry_run=a.dry_run,
+               rolling=a.rolling, rolling_window_s=a.window_min * 60, refit_every_s=a.refit_min * 60)
     bot = LeadLag(ex, models, p, record=not a.mock, clock=clock)
+    if a.rolling and not a.mock:
+        try:   # start from the most recent window of recorded data instead of waiting 10+ min
+            import pandas as pd
+            from .explore import _read
+            books = _read(Path(a.folder), "books.csv")
+            if books is not None and not books.empty:
+                recent = books[books.ts >= books.ts.max() - datetime.timedelta(seconds=p.rolling_window_s)]
+                log.info("rolling: initial refit on last %.0f min of %s/books.csv", a.window_min, a.folder)
+                bot.refit(recent)
+        except Exception as e:
+            log.warning("initial rolling refit failed: %s", e)
     signal.signal(signal.SIGTERM, _on_sigterm)   # `pkill -f optibook_bot` cancels our orders like Ctrl-C
     end, last_log = time.time() + a.seconds, 0.0
     try:

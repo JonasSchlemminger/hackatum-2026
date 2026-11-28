@@ -195,3 +195,21 @@ def test_diag_runs(tmp_path, monkeypatch, capsys):
     lead_lag_diag.main()
     out = capsys.readouterr().out
     assert "NVDA->SNDK" in out and "OUR FILLS" in out and "PnL change" in out
+
+
+def test_rolling_refit_turns_takes_on_and_off():
+    import time as _t
+    start = [PairModel("NVDA", "SNDK", a=[0.0] * 5, b=[0.0] * 3, take_ticks=TAKES_OFF),
+             PairModel("AVGO", "NBIS", a=[0.0] * 5, b=[0.0] * 3, take_ticks=TAKES_OFF)]
+    bot, ex = _bot(start, rolling=True, rolling_window_s=600, refit_every_s=60, take_size=5)
+    for _ in range(700):
+        ex.e.step(); bot.step()
+    on = {m.follower: m for m in bot.models}
+    assert on["SNDK"].take_ticks < TAKES_OFF and on["SNDK"].r2_test > 0.2      # lag 3s -> tradeable
+    assert bot.takes > 0
+    t0 = _t.time(); bot.last_refit = -1e9; bot._maybe_refit(float(ex.e.t)); assert _t.time() - t0 < 3   # refit is cheap
+    ex.e.links = {}                                    # regime change: the lag disappears
+    for _ in range(700):
+        ex.e.step(); bot.step()
+    assert all(m.take_ticks == TAKES_OFF for m in bot.models)
+    assert all(abs(p) <= config.POSITION_LIMIT for p in ex.positions().values())
