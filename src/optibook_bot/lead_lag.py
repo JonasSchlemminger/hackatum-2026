@@ -135,7 +135,7 @@ class Params:
     take_size: int = 10
     cooldown_s: float = 1.0          # min time between takes on the same follower+side
     quote: bool = True
-    half_spread_ticks: float = 1.0
+    half_spread_ticks: float = 0.5   # 0.5 = join the best bid/ask when fair is mid (spreads are 1 tick)
     quote_size: int = 5
     skew_ticks_per_100: float = 3.0  # quotes shift down this many ticks at +100 position
     max_pos: int = 80                # no new risk beyond this (exchange limit is 100)
@@ -152,9 +152,12 @@ class Params:
 
 
 class LeadLag:
-    def __init__(self, ex: SafeExchange, models: list[PairModel], p: Params, record: bool = True, clock=time.time):
+    def __init__(self, ex: SafeExchange, models: list[PairModel], p: Params, record: bool = True, clock=time.time,
+                 quote_only=()):
         self.ex, self.models, self.p, self.clock = ex, models, p, clock
-        self.stocks = sorted({m.leader for m in models} | {m.follower for m in models})
+        followers = {m.follower for m in models}
+        self.quote_only = [s for s in quote_only if s not in followers]   # quoted around plain microprice
+        self.stocks = sorted({m.leader for m in models} | followers | set(self.quote_only))
         self.hist = {s: History() for s in self.stocks}
         self.flow = {s: FlowHistory() for s in self.stocks}
         self.resting: dict[tuple[str, str], tuple[int, float]] = {}
@@ -243,8 +246,11 @@ class LeadLag:
     def _quote(self, s, fair, book, pos):
         center = fair - self.p.skew_ticks_per_100 * config.TICK * pos / 100
         hs = self.p.half_spread_ticks * config.TICK
-        bid = min(round_tick(center - hs), round_tick(book.asks[0].price - config.TICK))
-        ask = max(round_tick(center + hs), round_tick(book.bids[0].price + config.TICK))
+        # floor bids / ceil asks: never quote more aggressively than fair -/+ half spread
+        bid = min(round_tick(math.floor((center - hs) / config.TICK + 1e-6) * config.TICK),
+                  round_tick(book.asks[0].price - config.TICK))
+        ask = max(round_tick(math.ceil((center + hs) / config.TICK - 1e-6) * config.TICK),
+                  round_tick(book.bids[0].price + config.TICK))
         live = set(self.ex.outstanding(s).keys())
         self._sync_side(s, "bid", bid if pos < self.p.max_pos else None, live)
         self._sync_side(s, "ask", ask if pos > -self.p.max_pos else None, live)
@@ -294,7 +300,9 @@ class LeadLag:
             if s not in books:
                 continue
             pred = m.predict(self.hist[m.leader].at, self.hist[s].at, now, self.flow[s].at)
-            if pred is None:
+            if pred is None:                      # not enough history yet: quote around microprice, no takes
+                if self.p.quote and not self.p.dry_run:
+                    self._quote(s, micros[s], books[s], positions.get(s, 0))
                 continue
             fair = micros[s] * math.exp(pred)
             self.last_fair[s] = fair
@@ -306,6 +314,10 @@ class LeadLag:
                 pos = self._take(s, "ask", bid.price, bid.volume, pos, now)
             if self.p.quote and not self.p.dry_run:
                 self._quote(s, fair, book, pos)
+        if self.p.quote and not self.p.dry_run:
+            for s in self.quote_only:
+                if s in books:
+                    self._quote(s, micros[s], books[s], positions.get(s, 0))
         if self.p.hedge:
             self._hedge(self.ex.positions(), micros)
 
@@ -347,8 +359,11 @@ def main():
     ap.add_argument("--half-spread", type=float, default=Params.half_spread_ticks)
     ap.add_argument("--quote-size", type=int, default=Params.quote_size)
     ap.add_argument("--max-pos", type=int, default=Params.max_pos)
+    ap.add_argument("--skew", type=float, default=Params.skew_ticks_per_100, help="ticks of quote shift at +-100 position")
     ap.add_argument("--hedge", action="store_true")
     ap.add_argument("--dry-run", action="store_true", help="log signals, send no orders")
+    ap.add_argument("--quote-all", action="store_true",
+                    help="also market-make every other stock (leaders, AMD, VRT) around its microprice")
     ap.add_argument("--rolling", action="store_true",
                     help="refit on the last --window-min minutes every --refit-min minutes; takes only when the "
                          "recent out-of-sample signal is strong")
@@ -380,9 +395,9 @@ def main():
                  [round(x, 3) for x in m.a], [round(x, 3) for x in m.b], [f"{x:.2e}" for x in m.c], m.r2, m.take_ticks)
 
     p = Params(take_ticks=a.take_ticks, take_size=a.take_size, quote=not a.no_quote, half_spread_ticks=a.half_spread,
-               quote_size=a.quote_size, max_pos=a.max_pos, hedge=a.hedge, dry_run=a.dry_run,
+               quote_size=a.quote_size, max_pos=a.max_pos, skew_ticks_per_100=a.skew, hedge=a.hedge, dry_run=a.dry_run,
                rolling=a.rolling, rolling_window_s=a.window_min * 60, refit_every_s=a.refit_min * 60)
-    bot = LeadLag(ex, models, p, record=not a.mock, clock=clock)
+    bot = LeadLag(ex, models, p, record=not a.mock, clock=clock, quote_only=config.STOCKS if a.quote_all else ())
     if a.rolling and not a.mock:
         try:   # start from the most recent window of recorded data instead of waiting 10+ min
             import pandas as pd

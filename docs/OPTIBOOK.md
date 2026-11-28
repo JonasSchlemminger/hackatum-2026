@@ -56,6 +56,10 @@ markouts, PnL per window). So run with `--rolling`: the bot refits every 3 min o
 (first 2/3 train, last 1/3 test) and turns IOC takes on for a pair only when the test part has r2 > 0.02, >= 8 trades
 and >= 50 % winners; otherwise it just quotes. Logs a `REFIT` line per pair (main lag, test r2, takes on/off).
 `nohup python -m src.optibook_bot.lead_lag --rolling --pairs NVDA:SNDK MU:CRWV --take-size 5 --quote-size 5 --max-pos 40 > ll.log 2>&1 &`
+`--quote-all` also market-makes every other stock around its microprice (passive markouts were positive on all names).
+Quotes join the best bid/ask by default (`--half-spread 0.5`; bids floored, asks ceiled to the tick) and back off a tick
+on the side the microprice leans toward. Watch `python -m src.optibook_bot.lead_lag_diag` section 2 (passive markouts per stock)
+and drop names that go negative.
 `pkill -f optibook_bot` now cancels all our orders like Ctrl-C; positions stay unless `--flatten-on-exit` was given.
 
 ## Where to look for edge (in this order)

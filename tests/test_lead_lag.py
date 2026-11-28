@@ -213,3 +213,20 @@ def test_rolling_refit_turns_takes_on_and_off():
         ex.e.step(); bot.step()
     assert all(m.take_ticks == TAKES_OFF for m in bot.models)
     assert all(abs(p) <= config.POSITION_LIMIT for p in ex.positions().values())
+
+
+def test_quote_all_joins_best_on_every_stock():
+    m = PairModel("NVDA", "SNDK", a=[0.0], b=[0.0], take_ticks=TAKES_OFF)
+    e = MockExchange(seed=5, half_spread_ticks=0.5); e.connect()
+    c = FakeClock()
+    ex = SafeExchange(e, limiter=RateLimiter(1000, clock=c, sleep=c.sleep))
+    bot = LeadLag(ex, [m], Params(quote_size=20), record=False, clock=lambda: float(e.t), quote_only=config.STOCKS)
+    e.step(); bot.step()
+    for s in config.STOCKS:
+        bid, ask = ex.best(s)
+        prices = {o.side: o.price for o in ex.outstanding(s).values()}
+        assert prices.get("bid", 0) <= bid + 1e-9 and prices.get("ask", 1e9) >= ask - 1e-9   # never cross
+        assert "bid" in prices and "ask" in prices
+    for _ in range(300):
+        e.step(); bot.step()
+        assert all(abs(p) <= config.POSITION_LIMIT for p in ex.positions().values())
